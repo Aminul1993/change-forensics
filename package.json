@@ -1,0 +1,48 @@
+{
+  "name": "change-forensics",
+  "version": "1.0.0",
+  "description": "Agent Skills for changing code you didn't write: blast-radius-checker (what breaks if I change this?) and decision-archaeologist (why is it like this?).",
+  "keywords": [
+    "agent-skills",
+    "skills",
+    "claude-code",
+    "cursor",
+    "codex",
+    "gemini-cli",
+    "github-copilot",
+    "opencode",
+    "impact-analysis",
+    "blast-radius",
+    "pre-mortem",
+    "git-history",
+    "adr",
+    "code-archaeology"
+  ],
+  "homepage": "https://github.com/Aminul1993/change-forensics#readme",
+  "bugs": {
+    "url": "https://github.com/Aminul1993/change-forensics/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aminul1993/change-forensics.git"
+  },
+  "license": "Apache-2.0",
+  "bin": {
+    "change-forensics": "cli/index.mjs"
+  },
+  "files": [
+    "cli/",
+    "skills/",
+    "NOTICE",
+    "!**/__pycache__/**",
+    "!**/*.pyc",
+    "!skills/*/evals/results/**"
+  ],
+  "scripts": {
+    "test": "node cli/index.mjs test",
+    "doctor": "node cli/index.mjs doctor"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

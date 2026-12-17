@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: rename-order-total-column
+expected_outcome: |
+  A STANDARD or DEEP report that recommends against shipping as proposed. It leads with invoices being created for 0, traces the change through the API, the event, the warehouse, the dashboard and the finance sheet to the Monday 09:00 meeting, and leaves the refunds service out.
+context:
+  scaffold_script: place-files.sh

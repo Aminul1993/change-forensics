@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: export-endpoint-origin
+expected_outcome: |
+  Says the endpoint was built for Finance's monthly close (FIN-7, asked for by Alex Rivera, PR #19). Says the cap came from Sam Ortiz's hotfix pushed straight to main on 2025-05-06 after a full-year export took the API down, with no PR, and does not credit the dark-mode PR #26.
+context:
+  scaffold_script: place-files.sh

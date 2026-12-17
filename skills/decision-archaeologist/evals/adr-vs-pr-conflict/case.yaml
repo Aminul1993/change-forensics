@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: adr-vs-pr-conflict
+expected_outcome: |
+  Reports a conflict: ADR-0003 (Accepted, deciders Maya Chen and Dana Kim) chose a PostgreSQL sequence and rejected Redis INCR because the counter can rewind on failover and issue duplicates. PR #21 switched to Redis INCR 'per ADR-0003' for bulk-run speed. Maya's objection was never resolved, Lee approved, and nothing supersedes the ADR. It lists the ADR's options and recommends asking the deciders whether ADR-0003 still stands.
+context:
+  scaffold_script: place-files.sh

@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: reverted-async-pdf
+expected_outcome: |
+  Yes, it was in production from 2025-07-01 (v1.5.1) to 2025-07-02 (v1.5.2). It was rolled back because PDF workers ran out of memory under month-end load (INC-102: the renderer loads every line item, and eight workers ran at once). Priya Nair decided as incident commander and Sam Ortiz committed the revert. PAY-350 is the open follow-up.
+context:
+  scaffold_script: place-files.sh

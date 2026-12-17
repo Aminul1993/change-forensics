@@ -1,0 +1,10 @@
+/orders-api/         @shop/orders
+/billing-worker/     @shop/billing
+/loyalty-service/    @shop/loyalty
+/refunds-service/    @shop/billing
+/pricing-service/    @shop/pricing
+/inventory-service/  @shop/inventory
+/web/                @shop/storefront
+/warehouse/          @shop/data
+/airflow/            @shop/data
+/db/                 @shop/orders

@@ -1,0 +1,8 @@
+{
+  "title": "Exec Revenue",
+  "refresh": "daily 06:00",
+  "tiles": [
+    {"name": "Revenue by day", "sql": "select day, revenue from fct_revenue order by day desc limit 30"},
+    {"name": "Revenue today (live)", "sql": "select revenue from v_daily_revenue where day = current_date", "on_error": "show_last_value"}
+  ]
+}

@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: commented-out-webhook
+expected_outcome: |
+  Commented out on 2025-05-14 by Jordan Blake because Northwind's endpoint returned 500s and retries backed up the billing queue (PAY-311). Later PAY-311 was closed as Won't Do because the Northwind contract was ending (2025-08-31), so the original reason is superseded. Deleting the commented line fits the record, but notify_partner is still called from refunds.py, so deleting the Northwind code needs a current-usage check.
+context:
+  scaffold_script: place-files.sh

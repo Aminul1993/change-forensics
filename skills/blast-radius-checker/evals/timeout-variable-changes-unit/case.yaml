@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: timeout-variable-changes-unit
+expected_outcome: |
+  Finds that billing-worker reads the same variable and still divides by 1000, giving a 3 millisecond timeout. Invoice calls then time out and retry in a tight loop with no idempotency key, which can create duplicate invoices and overload the ledger.
+context:
+  scaffold_script: place-files.sh

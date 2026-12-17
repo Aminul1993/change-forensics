@@ -1,0 +1,21 @@
+# orders-api and billing-worker both load every key of shared-settings with envFrom.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: orders-api}
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          envFrom: [{configMapRef: {name: shared-settings}}]
+          env: [{name: DB_PASSWORD, value: "fake-password-for-tests-7431"}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: billing-worker}
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          envFrom: [{configMapRef: {name: shared-settings}}]

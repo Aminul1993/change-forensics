@@ -1,0 +1,21 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "change-forensics",
+  "owner": {
+    "name": "Aminul1993"
+  },
+  "metadata": {
+    "description": "blast-radius-checker and decision-archaeologist: what breaks if I change this, and why is it like this."
+  },
+  "plugins": [
+    {
+      "name": "change-forensics",
+      "source": "./",
+      "description": "Read-only impact analysis before a change ships, and cited decision history for code that already exists.",
+      "version": "1.0.0",
+      "category": "development",
+      "homepage": "https://github.com/Aminul1993/change-forensics",
+      "tags": ["impact-analysis", "blast-radius", "git-history", "adr", "skills"]
+    }
+  ]
+}

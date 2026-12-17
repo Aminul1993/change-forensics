@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+
+# Node
+node_modules/
+*.tgz
+npm-debug.log*
+
+# Eval output: `claude plugin eval` writes <eval dir>/results/<timestamp>/
+skills/*/evals/results/
+# Hand-built eval workspaces and saved reports (see README, "Running evals & tests")
+eval-workspaces/
+
+# Copies made by running the CLI inside this repo
+/.claude/skills/
+/.cursor/skills/
+/.agents/skills/
+/.gemini/skills/
+/.github/skills/
+/.opencode/skills/
+
+# OS and editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shared-settings
+data:
+  PAYMENT_TIMEOUT: "3000"
+  ORDER_TOPIC: "order.completed"

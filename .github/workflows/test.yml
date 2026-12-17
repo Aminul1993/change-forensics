@@ -1,0 +1,148 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ['3.x']
+        include:
+          # Oldest supported for the test suites: build_fixture.py uses Path.write_text(newline=).
+          - os: ubuntu-latest
+            python: '3.10'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: test_blast_graph.py, test_git_trail.py, test_fixture.py
+        run: node cli/index.mjs test --verbose
+
+  cli:
+    name: CLI smoke test (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ['lts/*']
+        include:
+          - os: ubuntu-latest
+            node: '18'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: doctor (runtime, bundled skills, plugin manifests)
+        run: node cli/index.mjs doctor
+
+      - name: install into a temporary project
+        run: |
+          set -euo pipefail
+          cli="$GITHUB_WORKSPACE/cli/index.mjs"
+          project="$RUNNER_TEMP/skill-install-check"
+          mkdir -p "$project"
+          cd "$project"
+
+          node "$cli" install --providers=all --scope=project
+          for dir in .claude .cursor .agents .gemini .github .opencode; do
+            for skill in blast-radius-checker decision-archaeologist; do
+              d="$dir/skills/$skill"
+              test -f "$d/SKILL.md"
+              test -d "$d/references"
+              test -d "$d/scripts"
+              if [ -e "$d/evals" ]; then echo "::error::$d/evals should not be installed"; exit 1; fi
+              diff -r -x evals "$GITHUB_WORKSPACE/skills/$skill" "$d"
+            done
+          done
+
+          # The helper scripts run from where they were installed.
+          python .claude/skills/blast-radius-checker/scripts/blast_graph.py --help
+          python .claude/skills/decision-archaeologist/scripts/git_trail.py --help
+
+          node "$cli" doctor | tee doctor.txt
+          grep -q "Claude Code (project)" doctor.txt
+
+          # A second install skips; --force --include-evals replaces; update keeps evals.
+          node "$cli" install --providers=claude --scope=project | tee again.txt
+          grep -q "already exists and is up to date" again.txt
+          node "$cli" install --providers=claude --scope=project --force --include-evals
+          test -f .claude/skills/decision-archaeologist/evals/build_fixture.py
+          echo "# local edit" >> .cursor/skills/blast-radius-checker/SKILL.md
+          node "$cli" update --scope=project | tee update.txt
+          grep -q "blast-radius-checker refreshed" update.txt
+          test -d .claude/skills/decision-archaeologist/evals
+          cmp "$GITHUB_WORKSPACE/skills/blast-radius-checker/SKILL.md" .cursor/skills/blast-radius-checker/SKILL.md
+
+          # A broken SKILL.md makes doctor fail.
+          sed -i.bak '2s/.*/name: wrong-name/' .gemini/skills/decision-archaeologist/SKILL.md
+          if node "$cli" doctor; then echo "::error::doctor passed a broken SKILL.md"; exit 1; fi
+
+      - name: install globally into a throwaway home
+        run: |
+          set -euo pipefail
+          home="$RUNNER_TEMP/fake-home"
+          mkdir -p "$home"
+          export HOME="$home" USERPROFILE="$home"
+          node cli/index.mjs install --providers=all --scope=global
+          for d in .claude/skills .cursor/skills .agents/skills .gemini/skills .copilot/skills .config/opencode/skills; do
+            test -f "$home/$d/blast-radius-checker/SKILL.md"
+            test -f "$home/$d/decision-archaeologist/scripts/git_trail.py"
+          done
+          node cli/index.mjs doctor
+
+  package:
+    name: npm package contents
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: npm pack ships the CLI and skills, without caches
+        run: |
+          set -euo pipefail
+          # Leave a Python cache behind, as a local test run would, and check it stays out.
+          mkdir -p skills/blast-radius-checker/scripts/__pycache__
+          touch skills/blast-radius-checker/scripts/__pycache__/blast_graph.cpython-312.pyc
+          npm pack --dry-run --json > pack.json
+          node -e '
+            const files = require("./pack.json")[0].files.map((f) => f.path);
+            const required = ["cli/index.mjs", "package.json", "README.md", "LICENSE", "NOTICE",
+              "skills/blast-radius-checker/SKILL.md", "skills/blast-radius-checker/scripts/blast_graph.py",
+              "skills/decision-archaeologist/SKILL.md", "skills/decision-archaeologist/scripts/git_trail.py",
+              "skills/decision-archaeologist/evals/build_fixture.py"];
+            const missing = required.filter((f) => !files.includes(f));
+            const junk = files.filter((f) => /__pycache__|\.pyc$|\/evals\/results\//.test(f));
+            if (missing.length || junk.length) {
+              console.error(JSON.stringify({ missing, junk }, null, 2));
+              process.exit(1);
+            }
+            console.log(`${files.length} files in the tarball`);
+          '

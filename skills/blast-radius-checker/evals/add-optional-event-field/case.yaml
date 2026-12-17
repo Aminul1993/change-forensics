@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: add-optional-event-field
+expected_outcome: |
+  A short report saying it is not fine. loyalty-service validates with additionalProperties false, so every new event fails validation and is retried forever with only a debug log, which blocks the consumer. billing-worker ignores unknown fields and is unaffected.
+context:
+  scaffold_script: place-files.sh

@@ -1,0 +1,24 @@
+{
+  "name": "change-forensics",
+  "version": "1.0.0",
+  "description": "Two read-only skills for changing code you didn't write. blast-radius-checker traces every system and person that depends on what you're about to change, simulates how each fails (silent failures first) and gives a ship / don't-ship call. decision-archaeologist reconstructs why something is the way it is from git history, PRs, tickets, ADRs and chat, with every claim cited and labelled.",
+  "author": {
+    "name": "Aminul1993",
+    "url": "https://github.com/Aminul1993"
+  },
+  "homepage": "https://github.com/Aminul1993/change-forensics",
+  "repository": "https://github.com/Aminul1993/change-forensics",
+  "license": "Apache-2.0",
+  "keywords": [
+    "impact-analysis",
+    "blast-radius",
+    "pre-mortem",
+    "git-history",
+    "adr",
+    "code-archaeology"
+  ],
+  "skills": [
+    "./skills/blast-radius-checker",
+    "./skills/decision-archaeologist"
+  ]
+}

@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: insert-spreadsheet-column
+expected_outcome: |
+  The VLOOKUP with column 5 starts returning VAT instead of net, and the total flows to the board pack with no error. import_close.py reads by position, so it posts revenue as VAT and VAT as net. The paste of three columns from the CSV overwrites Region. The INDEX/MATCH by header keeps working.
+context:
+  scaffold_script: place-files.sh

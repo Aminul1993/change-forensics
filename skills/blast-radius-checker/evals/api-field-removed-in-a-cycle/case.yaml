@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: api-field-removed-in-a-cycle
+expected_outcome: |
+  pricing-service falls back to 0 and marks every product as scarce, raising prices by 40 percent with no error. The storefront shows everything as out of stock. inventory-service reads the price tier back and lowers its reorder points, so the two services form a loop that writes wrong data.
+context:
+  scaffold_script: place-files.sh

@@ -1,0 +1,22 @@
+[
+  {"query": "why is SESSION_COOKIE_SECURE set to False in the prod settings file? was that on purpose or did someone forget?", "should_trigger": true},
+  {"query": "who signed off on moving the reports queries to the read replica? I want to undo it but need to know who to talk to first", "should_trigger": true},
+  {"query": "there's a whole block in sync_orders() commented out with a 'DO NOT ENABLE' note above it. any idea what happened there?", "should_trigger": true},
+  {"query": "can you dig up the history of the bulk import feature? when did it land and did it ever actually go out to prod", "should_trigger": true},
+  {"query": "our retry loop sleeps for exactly 7 seconds between attempts. is there a reason it's 7 or can I just make it configurable", "should_trigger": true},
+  {"query": "the ADR says we chose RabbitMQ but the code uses SQS everywhere. what happened between the two?", "should_trigger": true},
+  {"query": "why did we revert the new pricing engine last summer? I remember it being merged and then it was gone", "should_trigger": true},
+  {"query": "is the Safari workaround in auth/middleware.py still needed or can it go? it references a bug from 2021", "should_trigger": true},
+  {"query": "what options did the team look at before going with GraphQL for the mobile API, and why were they dropped?", "should_trigger": true},
+  {"query": "trace back when tenant_id became nullable on the invoices table and who decided it, there's no comment anywhere", "should_trigger": true},
+  {"query": "explain how the token bucket in app/ratelimit.py works, step by step", "should_trigger": false},
+  {"query": "the invoice export endpoint is returning 500s right now, can you help me find the bug?", "should_trigger": false},
+  {"query": "if I rename the tax_region column to vat_region, what breaks downstream?", "should_trigger": false},
+  {"query": "write an ADR proposing that we move invoice numbering back to a database sequence", "should_trigger": false},
+  {"query": "should we use Redis or Postgres for our new job queue? give me pros and cons", "should_trigger": false},
+  {"query": "summarise the commits that went into main last week for the release notes", "should_trigger": false},
+  {"query": "git says I'm in detached HEAD state, how do I get back to my branch without losing work?", "should_trigger": false},
+  {"query": "review PR 412 for bugs and security problems before I merge it", "should_trigger": false},
+  {"query": "find every place in the codebase that calls notify_partner", "should_trigger": false},
+  {"query": "set up a pre-commit hook that blocks commits containing API keys", "should_trigger": false}
+]

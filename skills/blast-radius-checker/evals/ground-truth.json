@@ -1,0 +1,75 @@
+{
+  "rename-order-total-column": {
+    "consumers": {
+      "Run-time lookup in reports": "reports\\.py",
+      "Revenue view": "v_daily_revenue|views\\.sql",
+      "Lifetime value trigger": "trg_orders_lifetime_value|procs\\.sql|lifetime_value",
+      "Web order card": "OrderCard",
+      "Billing worker": "billing[- ]worker|billing/consumer",
+      "Loyalty service": "loyalty",
+      "Warehouse staging": "stg_orders",
+      "Warehouse revenue": "fct_revenue",
+      "Nightly DAG": "nightly_revenue",
+      "Exec dashboard": "Exec Revenue|exec_revenue",
+      "Finance workbook": "finance_close|Summary tab|finance (close )?(workbook|sheet)",
+      "Monday review": "Monday.{0,40}(review|09:00|meeting)|monday-revenue-review"
+    },
+    "decoys": {
+      "Refunds service": "refund"
+    },
+    "gaps": {
+      "LogiTrack webhook": "LogiTrack"
+    }
+  },
+  "add-optional-event-field": {
+    "consumers": {
+      "Loyalty service": "loyalty",
+      "Billing worker": "billing"
+    },
+    "decoys": {},
+    "gaps": {}
+  },
+  "timeout-variable-changes-unit": {
+    "consumers": {
+      "Orders payments": "payments\\.py",
+      "Billing invoices": "invoices\\.py|billing-worker"
+    },
+    "decoys": {},
+    "gaps": {}
+  },
+  "drop-column-docs-say-unused": {
+    "consumers": {
+      "Accountants' export": "export\\.py",
+      "API serializer": "serializers\\.py|__all__"
+    },
+    "decoys": {},
+    "gaps": {}
+  },
+  "remove-variable-no-hits": {
+    "consumers": {},
+    "decoys": {},
+    "gaps": {
+      "Vault": "vault",
+      "CI": "\\bCI\\b|pipeline"
+    }
+  },
+  "api-field-removed-in-a-cycle": {
+    "consumers": {
+      "Pricing service": "pricing",
+      "Storefront badge": "StockBadge",
+      "Reorder point loop": "reorder_point|reorder point"
+    },
+    "decoys": {},
+    "gaps": {}
+  },
+  "insert-spreadsheet-column": {
+    "consumers": {
+      "Summary lookup": "VLOOKUP",
+      "Ledger importer": "import_close",
+      "Board pack": "Board Pack",
+      "CSV paste": "revenue_latest|paste"
+    },
+    "decoys": {},
+    "gaps": {}
+  }
+}

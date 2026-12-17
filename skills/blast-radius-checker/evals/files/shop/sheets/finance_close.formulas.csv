@@ -1,0 +1,8 @@
+tab,cell,content
+Revenue,A1:E1,"headers: day, orders, revenue, vat, net (A:C pasted from /shares/finance/revenue_latest.csv)"
+Revenue,D2,=C2*0.2
+Revenue,E2,=C2-D2
+Summary,B2,"=IFERROR(VLOOKUP(A2,Revenue!A:E,5,FALSE),0)"
+Summary,B33,=SUM(B2:B32)
+Board Pack,C4,=Summary!B33
+Board Pack,C5,"=INDEX(Revenue!A:E,MATCH(TODAY()-1,Revenue!A:A,0),MATCH(""net"",Revenue!1:1,0))"

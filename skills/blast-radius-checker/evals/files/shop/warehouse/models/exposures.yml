@@ -1,0 +1,9 @@
+version: 2
+exposures:
+  - name: exec_revenue_dashboard
+    type: dashboard
+    owner:
+      name: Finance Analytics
+      email: finance-analytics@shop.example
+    depends_on:
+      - ref('fct_revenue')

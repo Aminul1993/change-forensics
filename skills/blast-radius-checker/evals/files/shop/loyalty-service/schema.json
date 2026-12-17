@@ -1,0 +1,12 @@
+{
+  "title": "order.completed",
+  "type": "object",
+  "required": ["order_id", "customer_id", "total_amount"],
+  "additionalProperties": false,
+  "properties": {
+    "event_id": {"type": "string"},
+    "order_id": {"type": "integer"},
+    "customer_id": {"type": "integer"},
+    "total_amount": {"type": "string"}
+  }
+}

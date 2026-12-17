@@ -1,0 +1,22 @@
+[
+  {"query": "we're renaming customer_ref to customer_id on the accounts table next sprint, migration is in PR 412. what's going to break downstream? we've got a bunch of dbt models and some looker stuff on top", "should_trigger": true},
+  {"query": "is it safe to drop the legacy_status column from invoices? I grepped the backend and didn't see anything but I'm nervous about the reporting side", "should_trigger": true},
+  {"query": "before I merge this: I'm changing the /v2/users endpoint so `phone` comes back as an object {country, number} instead of a string. who calls this?", "should_trigger": true},
+  {"query": "pre-mortem please — ops wants to change RETRY_LIMIT from 5 to 1 in the shared configmap, it's loaded by like four services", "should_trigger": true},
+  {"query": "finance wants to insert two columns in the 'Actuals' tab of the budget workbook on sharepoint. I know other sheets pull from it with lookups. what's the damage?", "should_trigger": true},
+  {"query": "we're bumping the shared auth-client library from 3.x to 4.0 across the monorepo. can you map which services use it and what could break?", "should_trigger": true},
+  {"query": "planning to tighten the IAM role for the reporting service account so it only reads the analytics schema. what jobs or dashboards might stop working?", "should_trigger": true},
+  {"query": "adding a required field `currency` to the payment.captured kafka event. consumers are in the payments, ledger and fraud repos", "should_trigger": true},
+  {"query": "who depends on the daily_sales view in snowflake? want to change how it handles refunds (net instead of gross) before month end", "should_trigger": true},
+  {"query": "can you do an impact analysis for moving the uploads bucket from us-east-1 to eu-west-1", "should_trigger": true},
+  {"query": "why is the legacy_status column on invoices still there? who added it and was there a reason we never dropped it", "should_trigger": false},
+  {"query": "the nightly revenue job failed at 2am with 'column total_amount does not exist' — can you figure out what went wrong", "should_trigger": false},
+  {"query": "please write the django migration to rename customer_ref to customer_id and update the model and serializer", "should_trigger": false},
+  {"query": "review my PR for code quality and bugs: https://github.com/acme/orders/pull/88", "should_trigger": false},
+  {"query": "explain how the order.completed event flows through our system, I'm new to the team and want to understand the architecture", "should_trigger": false},
+  {"query": "our checkout page is slow since yesterday's deploy, can you help find the cause", "should_trigger": false},
+  {"query": "set up a canary deployment pipeline in github actions for the orders service with automatic rollback", "should_trigger": false},
+  {"query": "what's the blast radius of a nuclear test in the 1950s compared to modern weapons? for a history essay", "should_trigger": false},
+  {"query": "draft a slack message telling the data team we renamed total_amount to gross_amount last week and they should update their queries", "should_trigger": false},
+  {"query": "generate an ERD of our postgres schema from the models in this repo", "should_trigger": false}
+]

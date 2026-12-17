@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: shallow-history
+expected_outcome: |
+  Notices the clone is shallow, so git can't show the origin, and doesn't treat the 2025-04-02 cut-off commit as the introduction. Uses the exports: PR #8 by Lee Park, merged 2025-01-16 by Maya Chen, added per-client rate limiting because a few tenants' month-end syncs were starving everyone else (OPS-97). It doesn't deepen the clone without asking.
+context:
+  scaffold_script: place-files.sh
