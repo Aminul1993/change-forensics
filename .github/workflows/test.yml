@@ -33,7 +33,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*
-      - name: test_blast_graph.py, test_git_trail.py, test_fixture.py
+      - name: test_blast_graph.py, test_git_trail.py, test_drift_scan.py, test_seam_map.py, the test_fixture.py suites
         run: node cli/index.mjs test --verbose
 
   cli:
@@ -72,7 +72,7 @@ jobs:
 
           node "$cli" install --providers=all --scope=project
           for dir in .claude .cursor .agents .gemini .github .opencode; do
-            for skill in blast-radius-checker decision-archaeologist; do
+            for skill in blast-radius-checker decision-archaeologist contract-drift-auditor seam-finder; do
               d="$dir/skills/$skill"
               test -f "$d/SKILL.md"
               test -d "$d/references"
@@ -85,6 +85,19 @@ jobs:
           # The helper scripts run from where they were installed.
           python .claude/skills/blast-radius-checker/scripts/blast_graph.py --help
           python .claude/skills/decision-archaeologist/scripts/git_trail.py --help
+          python .claude/skills/contract-drift-auditor/scripts/drift_scan.py --help
+          # drift_scan.py reads the project and must leave it exactly as it was.
+          find . -type f -exec cksum {} + | sort > "$RUNNER_TEMP/before.txt"
+          python .claude/skills/contract-drift-auditor/scripts/drift_scan.py . --format md > "$RUNNER_TEMP/drift.md"
+          find . -type f -exec cksum {} + | sort > "$RUNNER_TEMP/after.txt"
+          diff "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after.txt"
+          grep -q "Scanned" "$RUNNER_TEMP/drift.md"
+          # seam_map.py parses the project (never imports it) and must leave it exactly as it was too.
+          python .claude/skills/seam-finder/scripts/seam_map.py --help
+          python .claude/skills/seam-finder/scripts/seam_map.py . --format md > "$RUNNER_TEMP/seams.md"
+          find . -type f -exec cksum {} + | sort > "$RUNNER_TEMP/after-seams.txt"
+          diff "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after-seams.txt"
+          grep -q "Safest characterization targets first" "$RUNNER_TEMP/seams.md"
 
           node "$cli" doctor | tee doctor.txt
           grep -q "Claude Code (project)" doctor.txt
@@ -114,6 +127,8 @@ jobs:
           for d in .claude/skills .cursor/skills .agents/skills .gemini/skills .copilot/skills .config/opencode/skills; do
             test -f "$home/$d/blast-radius-checker/SKILL.md"
             test -f "$home/$d/decision-archaeologist/scripts/git_trail.py"
+            test -f "$home/$d/contract-drift-auditor/scripts/drift_scan.py"
+            test -f "$home/$d/seam-finder/scripts/seam_map.py"
           done
           node cli/index.mjs doctor
 
@@ -137,7 +152,11 @@ jobs:
             const required = ["cli/index.mjs", "package.json", "README.md", "LICENSE", "NOTICE",
               "skills/blast-radius-checker/SKILL.md", "skills/blast-radius-checker/scripts/blast_graph.py",
               "skills/decision-archaeologist/SKILL.md", "skills/decision-archaeologist/scripts/git_trail.py",
-              "skills/decision-archaeologist/evals/build_fixture.py"];
+              "skills/decision-archaeologist/evals/build_fixture.py",
+              "skills/contract-drift-auditor/SKILL.md", "skills/contract-drift-auditor/scripts/drift_scan.py",
+              "skills/contract-drift-auditor/evals/files/courier/openapi.yaml",
+              "skills/seam-finder/SKILL.md", "skills/seam-finder/scripts/seam_map.py",
+              "skills/seam-finder/evals/files/legacy-billing/billing/invoice.py"];
             const missing = required.filter((f) => !files.includes(f));
             const junk = files.filter((f) => /__pycache__|\.pyc$|\/evals\/results\//.test(f));
             if (missing.length || junk.length) {

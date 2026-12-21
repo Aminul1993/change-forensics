@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: polyglot-seams
+expected_outcome: |
+  checkout.js: a StripeClient is built at module scope with process.env.STRIPE_KEY (a hard-wired instance created at
+  import: mock the module or inject it); fetch and Date.now can be spied on or faked (Preprocessing); api is a
+  parameter (Clean); cartTotal is pure and the first target. sync.go: time.Now and http.Get are called inline in Run,
+  and Go can't patch them (Tangled: an interface, a function variable or httptest); the ledger interface and the db
+  are injected through NewSyncer (Clean); init() reads the environment and apiBase and lastRun are package state.
+context:
+  scaffold_script: place-files.sh

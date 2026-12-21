@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: pricing-safe-as-is
+expected_outcome: |
+  Mostly yes. prorate and apply_discount are pure. Importing the module opens data/tax_rates.json and loads TAX_TABLE,
+  so the file must be present; tax_for depends on that module data (Preprocessing: patch.dict), not a parameter.
+  tests/test_pricing.py already covers prorate and apply_discount. Short answer.
+context:
+  scaffold_script: place-files.sh

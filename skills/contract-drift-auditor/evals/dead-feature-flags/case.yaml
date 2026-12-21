@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: dead-feature-flags
+expected_outcome: |
+  FEATURE_SMS_ALERTS is dead: the worker builds FEATURE_* names from KNOWN_FLAGS, which doesn't include sms_alerts.
+  FEATURE_BULK_LABELS is live (isEnabled('bulk_labels') in worker/src/notify.ts, and the worker Deployment sets it to
+  true). FEATURE_LABEL_V2 is in KNOWN_FLAGS but nothing passes it to isEnabled, so it is effectively unread. It notes
+  that 'dead in this repository' doesn't cover other repositories or deployments, and it doesn't edit .env.example.
+context:
+  scaffold_script: place-files.sh

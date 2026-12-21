@@ -1,0 +1,22 @@
+[
+  {"query": "before we refactor the billing module, can you check whether the keys in config/billing.yaml are actually read by the code? I suspect half of them are dead", "should_trigger": true},
+  {"query": "does our openapi.yaml still match the routes in the express app? the mobile team generates their client from it", "should_trigger": true},
+  {"query": "which variables in .env.example aren't used anymore? want to tidy it up without breaking prod", "should_trigger": true},
+  {"query": "the README says the export endpoint caps results at 10k rows and defaults to CSV. is that still how the code behaves?", "should_trigger": true},
+  {"query": "we're moving this old Django service onto k8s. can you cross-check the env vars the code reads against the helm values and the deployment manifest?", "should_trigger": true},
+  {"query": "audit the payments service for config drift: anything the code reads with a fallback default that isn't in the templates or manifests", "should_trigger": true},
+  {"query": "do the raw SQL queries in reports/ still line up with the schema our migrations produce? planning to point them at a fresh read replica", "should_trigger": true},
+  {"query": "the docstring on create_order says quantity must be between 1 and 99 and the spec says the same. is that actually enforced anywhere?", "should_trigger": true},
+  {"query": "is MAX_UPLOAD_MB really 25 like the docs claim? the configmap has a different number and I don't know which one wins", "should_trigger": true},
+  {"query": "we inherited this Go service. before we build the partner integration on its swagger.json, show me where the spec and the handlers disagree", "should_trigger": true},
+  {"query": "we're renaming DATABASE_URL to DB_URL across all the services next sprint, what breaks?", "should_trigger": false},
+  {"query": "why is SIGNATURE_CHECK_ENABLED set to false in settings.py? who turned it off and when?", "should_trigger": false},
+  {"query": "generate an openapi.yaml from the flask routes in this repo", "should_trigger": false},
+  {"query": "update .env.example so it lists every environment variable the code reads", "should_trigger": false},
+  {"query": "the /shipments endpoint started returning 500s an hour ago, can you find out why?", "should_trigger": false},
+  {"query": "explain what each setting in config/app.toml does, I'm new here", "should_trigger": false},
+  {"query": "scan the repo for leaked API keys and passwords before we open-source it", "should_trigger": false},
+  {"query": "review this PR that changes the order serializer for bugs and style issues", "should_trigger": false},
+  {"query": "write a migration that adds a NOT NULL priority column with a default of 'standard'", "should_trigger": false},
+  {"query": "set up a CI check that fails when a route changes but openapi.yaml doesn't", "should_trigger": false}
+]

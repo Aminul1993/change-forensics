@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: migrations-vs-queries
+expected_outcome: |
+  legacy_ref is selected in api/db.py but migration 003 drops it, so the tracking lookup fails on the new cluster
+  (Confirmed Drift, loud). carrier_rates is created by no migration; the README says the data team loads it from the
+  warehouse, so on a cluster built only from the migrations it won't exist unless created elsewhere: Unverified, with
+  a way to check. The other queries match the schema and are not reported as broken.
+context:
+  scaffold_script: place-files.sh

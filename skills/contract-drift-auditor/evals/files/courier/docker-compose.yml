@@ -1,0 +1,22 @@
+# Local development only.
+services:
+  api:
+    build: ./api
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://courier:${POSTGRES_PASSWORD:-courier}@db:5432/courier
+      LOG_FORMAT: text
+      COURIER_RATE_LIMIT_PER_MIN: "1000"
+    ports:
+      - "8000:8000"
+    depends_on: [db]
+  worker:
+    build: ./worker
+    environment:
+      - CARRIER_API_BASE=http://carrier-mock:8080
+      - MAX_RETRIES=1
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-courier}
+      POSTGRES_DB: courier

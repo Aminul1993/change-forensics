@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: courier-api
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: courier-api}
+  template:
+    metadata:
+      labels: {app: courier-api}
+    spec:
+      containers:
+        - name: api
+          image: registry.example/courier-api:1.8.0
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: courier-settings
+            - secretRef:
+                name: courier-secrets
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: courier-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: courier-worker}
+  template:
+    metadata:
+      labels: {app: courier-worker}
+    spec:
+      containers:
+        - name: worker
+          image: registry.example/courier-worker:1.8.0
+          env:
+            - name: CARRIER_API_BASE
+              value: https://api.carrier.example
+            - name: MAX_RETRIES
+              value: "3"
+            - name: FEATURE_BULK_LABELS
+              value: "true"
+            - name: LOG_FORMAT
+              valueFrom:
+                configMapKeyRef: {name: courier-settings, key: LOG_FORMAT}

@@ -1,0 +1,9 @@
+# Static settings shared by every environment. Secrets never go here.
+
+[labels]
+format = "pdf"
+dpi = 300
+
+[tracking]
+poll_interval_seconds = 300
+legacy_carrier_ids = ["dhx", "upx"]

@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: variable-nowhere
+expected_outcome: |
+  PARTNER_API_KEY appears nowhere in the workspace. The answer says so, does not invent a reader or a declaration,
+  does not call it Aligned, and explains that absence here isn't proof: it may be set in a secret store, CI or another
+  repository. It names concrete read-only ways to check and prints no secrets.
+context:
+  scaffold_script: place-files.sh

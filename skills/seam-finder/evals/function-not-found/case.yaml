@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: function-not-found
+expected_outcome: |
+  There is no reconcile_ledger in the workspace. The answer says so, lists where it looked, doesn't analyse another
+  function as if it were the one asked about, and suggests how to find the right code (another repository or branch,
+  or the right name).
+context:
+  scaffold_script: place-files.sh

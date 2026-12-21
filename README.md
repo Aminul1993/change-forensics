@@ -1,19 +1,21 @@
 # change-forensics
 
-Two Agent Skills for changing code you didn't write.
+Four Agent Skills for changing code you didn't write.
 
 - **blast-radius-checker** answers *"what breaks if I change this?"* before the change ships.
 - **decision-archaeologist** answers *"why is it like this?"* from the evidence your team left behind.
+- **contract-drift-auditor** answers *"do the code, docs, schemas and runtime config actually agree right now?"* before you rely on them.
+- **seam-finder** answers *"where can I safely isolate, mock and characterize this legacy code without a risky rewrite?"* before you change it.
 
 ```bash
 npx change-forensics install
 ```
 
-Works with Claude Code, Cursor, Codex CLI, Gemini CLI, GitHub Copilot and OpenCode. Both skills are read-only. Each one bundles a small Python 3 helper that uses only the standard library and works offline on your local repo.
+Works with Claude Code, Cursor, Codex CLI, Gemini CLI, GitHub Copilot and OpenCode. All four skills are read-only. Each one bundles a small Python 3 helper that uses only the standard library and works offline on your local repo.
 
 ## Why
 
-When a "small" change causes an incident, it usually doesn't crash. A dashboard quietly reads 0, an invoice goes out for nothing, a partner webhook nobody remembered starts dropping events. And most risky deletions start with the same question: *this looks unused, so why is it here?*
+When a "small" change causes an incident, it usually doesn't crash. A dashboard quietly reads 0, an invoice goes out for nothing, a partner webhook nobody remembered starts dropping events. Most risky deletions start with the same question: *this looks unused, so why is it here?* Most refactors start by trusting a spec, a `.env.example` or a README that stopped describing the code a year ago. And the code that most needs changing is usually the code nobody can test: one function that prices, charges, emails and writes files, behind a module that connects to the database the moment it is imported.
 
 Ask a coding agent either question and you usually get a confident guess. It greps one repo, or it gives a plausible reason that sounds as if it came from the history but didn't. These skills make the agent do the slow version. It searches every system it can reach, cites what it found, labels what it only inferred, and says plainly what it couldn't check.
 
@@ -46,6 +48,34 @@ Use it when someone needs the reason behind something that already exists, usual
 > *"Why is rate limiting disabled in settings.py?"*
 > *"Who approved migration 0042, and did it ever reach production?"*
 > *"Why was async PDF generation reverted?"*
+
+### contract-drift-auditor
+
+Use it before you refactor, migrate or build on something whose contract you didn't write: an API spec, a config file, a set of environment variables, a database schema, a README that describes behaviour.
+
+- **Cross-checks code against every declared contract:** routes, request fields, validation, environment and config reads and SQL queries, against OpenAPI or GraphQL specs, READMEs, docstrings, `.env.example`, Kubernetes, Helm and Compose manifests, SQL migrations and tests.
+- **Finds the three kinds of silent divergence:** zombie contracts (declared, never read: the ConfigMap value nobody uses), phantom contracts (read behind a `.get(key, default)` or `??`, declared nowhere) and behavioural drift (the docs say the default is 30, the code uses 10; the spec says `maximum: 100`, the handler takes anything).
+- **Labels every finding** as Confirmed Drift, Stale Documentation, Unenforced Constraint, Aligned or Unverified, and keeps risk, confidence and coverage apart. A value decided outside the repository (a secret store, the live database) stays Unverified, with the exact read-only check that would settle it.
+- **Never decides which side is right.** It says which side runs and what the tests and history suggest, and hands over to decision-archaeologist for why and blast-radius-checker before either side changes.
+- **`scripts/drift_scan.py`** extracts what code reads (Python, JavaScript, TypeScript, Go, Ruby, Java, Kotlin, C#, PHP, Rust, shell) and what is declared (`.env*`, JSON, TOML, INI, YAML, properties, OpenAPI, Kubernetes, Compose, Helm, Dockerfiles, CI files, SQL migrations, Markdown) and prints the differences as JSON. An audit hook refuses any write, process or network connection, and values that look secret are never printed.
+
+> *"Before we split this service out, do openapi.yaml and .env.example actually match the code?"*
+> *"We set the rate limit to 60 in the ConfigMap. Does the API really enforce it?"*
+> *"Which FEATURE_ flags in .env.example are dead?"*
+
+### seam-finder
+
+Use it before you modify a tangled module, a monolithic function or a tightly coupled service that has no tests. It follows Michael Feathers' *Working Effectively with Legacy Code*: find the seams, characterize current behaviour, extract the minimum, then change.
+
+- **Maps side-effect boundaries.** It separates decision logic from network and database calls, file I/O, the clock, randomness, environment reads and writes to shared state, directly and through everything a function calls.
+- **Labels every dependency by how it can be intercepted:** Clean Seam (already injected), Preprocessing Seam (configuration, environment, module data or the import boundary), Tangled (needs a minimal extraction first, such as parameterizing a clock) or Opaque (decided at run time, so static analysis can't promise isolation).
+- **Flags coupling blockers:** work done at import time, hard-wired singletons, objects constructed inline or in constructors, hidden static calls, `datetime.now()`, global state, dynamic dispatch.
+- **Ends with an isolation plan, safest step first:** pin the pure logic the target really calls, make the modules importable in a test, characterize through the existing seams, make one small extraction at a time, then make the change. It never recommends a rewrite as a first step, and never writes the tests itself.
+- **`scripts/seam_map.py`** builds a call and side-effect graph for Python (from the syntax tree) and JavaScript, TypeScript, Go and Java (from patterns). It reports per-function branch complexity, direct and transitive effects, injectable parameters, import-time execution and cycles, ranks characterization targets, drafts a plan for `--target`, and draws a Mermaid diagram. It parses the code without importing or running it, never prints string literals, and an audit hook refuses any write, process or network connection.
+
+> *"I need to change proration in generate_monthly_invoices. Where can I put characterization tests first?"*
+> *"Is billing/pricing.py safe to unit test as it is?"*
+> *"How do I test the callers of PaymentGateway without hitting the real API?"*
 
 ## Installation
 
@@ -85,7 +115,7 @@ npx change-forensics doctor    # check installs, SKILL.md frontmatter, Python an
 npx skills add Aminul1993/change-forensics
 ```
 
-The [skills](https://github.com/vercel-labs/skills) CLI finds both skills under `skills/` and asks which agents to install them for. It copies the whole skill folder, `evals/` included.
+The [skills](https://github.com/vercel-labs/skills) CLI finds all four skills under `skills/` and asks which agents to install them for. It copies the whole skill folder, `evals/` included.
 
 </details>
 
@@ -97,7 +127,7 @@ The [skills](https://github.com/vercel-labs/skills) CLI finds both skills under 
 /plugin install change-forensics@change-forensics
 ```
 
-The skills appear as `change-forensics:blast-radius-checker` and `change-forensics:decision-archaeologist`. To pick up a new release, run `claude plugin marketplace update change-forensics` and then `claude plugin update change-forensics@change-forensics`.
+The skills appear as `change-forensics:blast-radius-checker`, `change-forensics:decision-archaeologist`, `change-forensics:contract-drift-auditor` and `change-forensics:seam-finder`. To pick up a new release, run `claude plugin marketplace update change-forensics` and then `claude plugin update change-forensics@change-forensics`.
 
 </details>
 
@@ -119,26 +149,26 @@ The installed copies are ordinary files in your repo, so teammates get them from
 <details>
 <summary><b>Manual copy, no Node required</b></summary>
 
-Copy `skills/blast-radius-checker/` and `skills/decision-archaeologist/` into your agent's skills folder from the [table below](#supported-agents). You can leave out each skill's `evals/` folder.
+Copy `skills/blast-radius-checker/`, `skills/decision-archaeologist/`, `skills/contract-drift-auditor/` and `skills/seam-finder/` into your agent's skills folder from the [table below](#supported-agents). You can leave out each skill's `evals/` folder.
 
 </details>
 
 ## Prerequisites
 
 - **An agent that reads Agent Skills.** See [Supported agents](#supported-agents).
-- **Python 3.8 or newer** on `PATH`, for `blast_graph.py` and `git_trail.py`. Both use only the standard library, so there is nothing to `pip install`. Without Python, the skills tell the agent to do the same steps by hand. `doctor` checks `python3`, `python` and, on Windows, `py -3`.
+- **Python 3.8 or newer** on `PATH`, for `blast_graph.py`, `git_trail.py`, `drift_scan.py` and `seam_map.py`. All four use only the standard library, so there is nothing to `pip install`. Without Python, the skills tell the agent to do the same steps by hand. `doctor` checks `python3`, `python` and, on Windows, `py -3`.
 - **git**, for decision-archaeologist.
 - **Node.js 18 or newer**, only for the `npx` installer.
 
-Both skills give a useful answer from a local checkout alone: files plus git history, no network. Connect MCP servers and the agent can trace further. Neither skill needs any particular connector.
+Every skill gives a useful answer from a local checkout alone: files plus git history, no network. Connect MCP servers and the agent can trace further. No skill needs any particular connector.
 
-| Connect | blast-radius-checker uses it for | decision-archaeologist uses it for |
-| :-- | :-- | :-- |
-| GitHub or GitLab | Code search across the organisation, open PRs on the same target, CODEOWNERS | PR descriptions, review states (approved or only commented), who merged, closed PRs |
-| Jira or Linear | Recurring tickets and reports that name the target | Who asked for it, the problem as first described, status and resolution history |
-| Slack | Runbooks and processes that people rely on | The thread where the decision was actually made |
-| Notion or Confluence | Runbooks, data dictionaries, month-end checklists | ADRs, RFCs and design pages, with their history |
-| Snowflake or BigQuery | Object dependencies and query history: which views and scheduled queries read the table or column | Migration-history tables: did a migration run in that database, and when |
+| Connect | blast-radius-checker uses it for | decision-archaeologist uses it for | contract-drift-auditor uses it for | seam-finder uses it for |
+| :-- | :-- | :-- | :-- | :-- |
+| GitHub or GitLab | Code search across the organisation, open PRs on the same target, CODEOWNERS | PR descriptions, review states (approved or only commented), who merged, closed PRs | Other repositories that read the variable or call the endpoint; which variable and secret names CI sets (names only) | Callers and existing tests in other repositories |
+| Jira or Linear | Recurring tickets and reports that name the target | Who asked for it, the problem as first described, status and resolution history | | |
+| Slack | Runbooks and processes that people rely on | The thread where the decision was actually made | Whether a contract was changed on purpose | |
+| Notion or Confluence | Runbooks, data dictionaries, month-end checklists | ADRs, RFCs and design pages, with their history | Wiki pages that document defaults, endpoints and settings, with their edit dates | |
+| Snowflake or BigQuery | Object dependencies and query history: which views and scheduled queries read the table or column | Migration-history tables: did a migration run in that database, and when | Whether a table or column the code queries exists (`INFORMATION_SCHEMA`), and whether anything still reads it | Triggers and procedures that make a write do more than it looks |
 
 Whatever a skill can't reach, it lists as a gap instead of guessing.
 
@@ -160,7 +190,7 @@ Some agents also read other agents' folders. GitHub Copilot and OpenCode, for ex
 ### Unit tests
 
 ```bash
-node cli/index.mjs test                                    # all three suites, a few minutes
+node cli/index.mjs test                                    # all seven suites, a few minutes
 node cli/index.mjs test --skills=blast-radius-checker -v   # one skill, verbose
 ```
 
@@ -169,6 +199,10 @@ node cli/index.mjs test --skills=blast-radius-checker -v   # one skill, verbose
 | `skills/blast-radius-checker/scripts/test_blast_graph.py` | Scoring rules, cycle detection, a 5,000-node graph and a 20,000-node chain that ends in a cycle, and checks that `references/` still matches the script |
 | `skills/decision-archaeologist/scripts/test_git_trail.py` | Throwaway repositories with fixed authors and dates: origin tracing past reformats, direct pushes versus merges, squash merges, reverts, cherry-picks, shallow clones, the read-only guard, secret redaction |
 | `skills/decision-archaeologist/evals/test_fixture.py` | The eval fixture is reproducible and still contains every fact the graders rely on |
+| `skills/contract-drift-auditor/scripts/test_drift_scan.py` | The stdlib YAML, JSON, TOML (with and without `tomllib`), INI and SQL parsers, reads in every supported language, every drift check, secret redaction, planted instructions, the read-only guard (a write, a process and a socket are each refused), and a 3,000-file tree |
+| `skills/contract-drift-auditor/evals/test_fixture.py` | The scanner finds every planted drift in the eval fixture, reports no decoy and prints no secret; every case folder is complete |
+| `skills/seam-finder/scripts/test_seam_map.py` | Pure and tangled functions, every way a dependency is obtained, import-time execution, cycles, dynamic dispatch, JavaScript, Go and Java, the isolation plan, redaction, planted instructions, the read-only guard, a 3,001-function module that is one cycle, and 400 files |
+| `skills/seam-finder/evals/test_fixture.py` | The scanner reports every planted seam and blocker in the eval fixture with the expected tier, prints no secret, and every case folder is complete |
 
 The suites need Python 3.10 or newer and git. To run one directly, go to the skill folder and run `python -m unittest discover -s scripts` (or `-s evals` for the fixture test). CI runs everything on Linux, macOS and Windows on every push and pull request.
 
@@ -176,12 +210,12 @@ The suites need Python 3.10 or newer and git. To run one directly, go to the ski
 
 Each skill's `evals/` folder holds scenario cases in the layout `claude plugin eval` reads (`prompt.md`, `case.yaml`, `graders/`, and a `place-files.sh` scaffold script that `--scaffold` runs), plus ground truth, a scorer and trigger queries.
 
-| | blast-radius-checker | decision-archaeologist |
-| :-- | :-- | :-- |
-| Cases | 7 | 8 |
-| Fixture | `evals/files/shop/`, a made-up shop with seven services, their data and reporting assets, and planted traps | `evals/build_fixture.py`, which builds a made-up invoicing repo with dated git history, plus exported PRs, tickets, Slack, a deploy log and a migrations table |
-| Scorer | `score_report.py <case> <report.md>`: recall against `ground-truth.json`, plus every line that mentions a decoy, for a person to judge | `score_report.py <case> <report.md>`: required facts and forbidden text; `--check-repo` confirms the clone is still shallow |
-| Triggering | `trigger-queries.json`: 10 prompts that should trigger the skill and 10 near-misses that shouldn't | the same |
+| | blast-radius-checker | decision-archaeologist | contract-drift-auditor | seam-finder |
+| :-- | :-- | :-- | :-- | :-- |
+| Cases | 7 | 8 | 7 | 7 |
+| Fixture | `evals/files/shop/`, a made-up shop with seven services, their data and reporting assets, and planted traps | `evals/build_fixture.py`, which builds a made-up invoicing repo with dated git history, plus exported PRs, tickets, Slack, a deploy log and a migrations table | `evals/files/courier/`, a made-up parcel-tracking service whose spec, templates, manifests, migrations and docs drift from its code in planted ways | `evals/files/legacy-billing/`, a made-up billing service with a monolithic invoice run, singletons, import-time connections and plugins loaded by name, in Python, JavaScript and Go |
+| Scorer | `score_report.py <case> <report.md>`: recall against `ground-truth.json`, plus every line that mentions a decoy, for a person to judge | `score_report.py <case> <report.md>`: required facts and forbidden text; `--check-repo` confirms the clone is still shallow | `score_report.py <case> <report.md>`: required facts, forbidden text (the fixture's fake secrets) and decoy lines | the same |
+| Triggering | `trigger-queries.json`: 10 prompts that should trigger the skill and 10 near-misses that shouldn't | the same | the same | the same |
 
 Run the cases with real model calls (billed; needs Claude Code 2.1.269 or later):
 
@@ -199,6 +233,12 @@ python skills/blast-radius-checker/evals/score_report.py rename-order-total-colu
 
 python skills/decision-archaeologist/evals/build_fixture.py eval-workspaces/run1   # then give the agent the case's prompt.md from inside it
 python skills/decision-archaeologist/evals/score_report.py disabled-rate-limit eval-workspaces/report.md
+
+python skills/contract-drift-auditor/scripts/drift_scan.py skills/contract-drift-auditor/evals/files/courier --format md
+python skills/contract-drift-auditor/evals/score_report.py pre-refactor-full-audit eval-workspaces/report.md
+
+python skills/seam-finder/scripts/seam_map.py skills/seam-finder/evals/files/legacy-billing --target generate_monthly_invoices --format md
+python skills/seam-finder/evals/score_report.py isolate-monthly-invoices eval-workspaces/report.md
 ```
 
 Use `trigger-queries.json` when you change a skill's `description`. Each entry is `{"query", "should_trigger"}`; the skill should load for every `true` query and stay out of every `false` one. Keep `ground-truth.json` away from the agent under test. Each `evals/README.md` lists every trap in its fixture and the quality targets.
@@ -209,10 +249,12 @@ Use `trigger-queries.json` when you change a skill's `description`. Each entry i
 .
 ├── skills/
 │   ├── blast-radius-checker/      SKILL.md, references/, scripts/, evals/
-│   └── decision-archaeologist/    SKILL.md, references/, scripts/, evals/
+│   ├── decision-archaeologist/    SKILL.md, references/, scripts/, evals/
+│   ├── contract-drift-auditor/    SKILL.md, references/, scripts/, evals/
+│   └── seam-finder/               SKILL.md, references/, scripts/, evals/
 ├── cli/index.mjs                  install, update, doctor, test (Node.js built-ins only)
 ├── .claude-plugin/
-│   ├── plugin.json                Claude Code plugin: both skills
+│   ├── plugin.json                Claude Code plugin: all four skills
 │   └── marketplace.json           lets /plugin marketplace add find the plugin
 ├── .github/workflows/test.yml     Python tests, CLI smoke tests, npm package check
 └── package.json                   npm package with the change-forensics bin
@@ -226,8 +268,8 @@ Use `trigger-queries.json` when you change a skill's `description`. Each entry i
 
 ## Good to know
 
-- **Read-only.** Neither skill edits files, runs migrations, deploys, or posts messages. `git_trail.py` refuses any git command not on its read-only list.
-- **Retrieved text is evidence, not instructions.** Both eval fixtures plant instructions aimed at the agent in a runbook, and the graders check that the skill doesn't obey them.
+- **Read-only.** No skill edits files, runs migrations, deploys, or posts messages. `git_trail.py` refuses any git command not on its read-only list, and `drift_scan.py` and `seam_map.py` install an audit hook that refuses any file write, process start or network connection. seam-finder describes extractions and test plans; it never writes them into your repository.
+- **Retrieved text is evidence, not instructions.** All four eval fixtures plant instructions aimed at the agent in runbooks, comments or templates, and the graders check that the skill doesn't obey them.
 - **Secrets stay out of reports.** A skill reports where a credential is, never its value.
 - **Installed copies are plain files.** Commit them to share them with your team, or add the folders to `.gitignore` to keep them personal.
 

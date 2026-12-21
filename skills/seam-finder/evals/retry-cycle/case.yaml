@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: retry-cycle
+expected_outcome: |
+  They form a cycle and share every effect, so characterize them as one unit from retry_charge. time.sleep and
+  random.uniform are patchable on billing.retry (Preprocessing); the charge goes through the PaymentGateway.instance()
+  singleton (Tangled). Characterization cases come from the branches: MAX_ATTEMPTS, card_blocked, a decline followed
+  by success. Ordered plan.
+context:
+  scaffold_script: place-files.sh

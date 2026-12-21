@@ -1,0 +1,78 @@
+openapi: 3.0.3
+info:
+  title: Courier API
+  version: 1.8.0
+  description: Create shipments and track parcels. Client SDKs are generated from this file.
+servers:
+  - url: https://api.courier.example/v2
+paths:
+  /shipments:
+    get:
+      operationId: listShipments
+      summary: List shipments, newest first
+      parameters:
+        - name: limit
+          in: query
+          schema: {type: integer, default: 20, minimum: 1, maximum: 100}
+        - name: status
+          in: query
+          schema: {type: string}
+      responses:
+        "200": {description: A page of shipments}
+    post:
+      operationId: createShipment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ShipmentCreate"
+      responses:
+        "201": {description: Created}
+        "400": {description: Invalid input}
+  /shipments/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      operationId: getShipment
+      responses:
+        "200": {description: The shipment}
+        "404": {description: Not found}
+    delete:
+      operationId: cancelShipment
+      summary: Cancel a shipment that has not been picked up yet
+      responses:
+        "204": {description: Cancelled}
+        "409": {description: Already picked up}
+  /tracking/{code}:
+    get:
+      operationId: trackParcel
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200": {description: Latest status}
+components:
+  schemas:
+    ShipmentCreate:
+      type: object
+      required: [reference, recipient_email]
+      properties:
+        reference:
+          type: string
+          maxLength: 64
+        recipient_email:
+          type: string
+          format: email
+        priority:
+          type: string
+          enum: [standard, express]
+          default: standard
+        notes:
+          type: string
+          maxLength: 500

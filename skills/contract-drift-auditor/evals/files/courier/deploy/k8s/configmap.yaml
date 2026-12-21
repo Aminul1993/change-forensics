@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: courier-settings
+data:
+  LOG_FORMAT: json
+  # Lowered from 600 after INC-2207 (one API key flooded the shipments endpoint).
+  COURIER_RATE_LIMIT_PER_MIN: "60"
+  SHIPMENT_CACHE_TTL: "300"

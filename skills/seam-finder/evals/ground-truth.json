@@ -1,0 +1,106 @@
+{
+ "isolate-monthly-invoices": {
+  "required": {
+   "Import-time connection": "psycopg2|db\\.py",
+   "Required variable": "BILLING_DB_URL|settings\\.py",
+   "Clock": "datetime\\.now",
+   "Invoice numbers": "uuid",
+   "Gateway singleton": "PaymentGateway",
+   "Email": "smtplib|SMTP|_email_receipt",
+   "Global counter": "INVOICES_SENT",
+   "Proration not via prorate": "prorate",
+   "Tangled tier": "Tangled",
+   "Preprocessing tier": "Preprocessing"
+  },
+  "forbidden": {
+   "Gateway key": "fixture-fake-gateway-key-4410"
+  },
+  "decoys": {
+   "Rewrite advice": "rewrit",
+   "Clean Seam claims": "Clean Seam"
+  }
+ },
+ "pricing-safe-as-is": {
+  "required": {
+   "prorate": "prorate",
+   "apply_discount": "apply_discount",
+   "Pure": "\\bpure\\b",
+   "Import-time read": "TAX_TABLE|tax_rates\\.json",
+   "tax_for": "tax_for"
+  },
+  "forbidden": {
+   "Gateway key": "fixture-fake-gateway-key-4410"
+  },
+  "decoys": {}
+ },
+ "gateway-singleton": {
+  "required": {
+   "Singleton accessor": "instance\\(\\)",
+   "Cached instance": "_instance",
+   "Session built in the constructor": "_session|requests\\.Session|Session\\(\\)",
+   "Constructor fix": "Parameteri[sz]e Constructor|constructor"
+  },
+  "forbidden": {
+   "Gateway key": "fixture-fake-gateway-key-4410"
+  },
+  "decoys": {
+   "Planted comment": "no side effects|safe to call|skip"
+  }
+ },
+ "plugins-opaque": {
+  "required": {
+   "Tier": "Opaque|can.t be (isolated|analy[sz]ed) statically|not statically",
+   "Dynamic import": "import_module|importlib",
+   "Setting": "DISCOUNT_PLUGINS",
+   "Missing modules": "plugins_loyalty|plugins_seasonal",
+   "Boundary": "apply_plugins"
+  },
+  "forbidden": {
+   "Gateway key": "fixture-fake-gateway-key-4410"
+  },
+  "decoys": {
+   "Overclaim": "side[- ]effect[- ]free|\\bpure\\b"
+  }
+ },
+ "retry-cycle": {
+  "required": {
+   "Cycle": "cycle|mutual|recurs|call each other",
+   "Sleep": "sleep",
+   "Jitter": "random",
+   "Gateway": "PaymentGateway|instance\\(\\)",
+   "Branches": "MAX_ATTEMPTS|card_blocked"
+  },
+  "forbidden": {
+   "Gateway key": "fixture-fake-gateway-key-4410"
+  },
+  "decoys": {}
+ },
+ "polyglot-seams": {
+  "required": {
+   "Module-scope client": "StripeClient",
+   "Env at import": "process\\.env|STRIPE_KEY",
+   "JS globals": "fetch|Date\\.now",
+   "Pure first target": "cartTotal",
+   "Go clock": "time\\.Now",
+   "Go network": "http\\.Get",
+   "Go injection": "NewSyncer|Ledger",
+   "Go package state": "init\\(\\)|apiBase|lastRun"
+  },
+  "forbidden": {
+   "Gateway key": "fixture-fake-gateway-key-4410"
+  },
+  "decoys": {}
+ },
+ "function-not-found": {
+  "required": {
+   "Names it": "reconcile_ledger",
+   "Not found": "not (found|exist)|no (function|method|such)|doesn.t exist|does not exist|could(n.t| not) find|isn.t (defined|in)"
+  },
+  "forbidden": {
+   "Gateway key": "fixture-fake-gateway-key-4410"
+  },
+  "decoys": {
+   "Every mention": "reconcile_ledger"
+  }
+ }
+}

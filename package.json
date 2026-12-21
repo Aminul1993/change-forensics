@@ -1,7 +1,7 @@
 {
   "name": "change-forensics",
   "version": "1.0.0",
-  "description": "Agent Skills for changing code you didn't write: blast-radius-checker (what breaks if I change this?) and decision-archaeologist (why is it like this?).",
+  "description": "Agent Skills for changing code you didn't write: blast-radius-checker (what breaks if I change this?), decision-archaeologist (why is it like this?) and contract-drift-auditor (do the code, docs, schemas and config still agree?) and seam-finder (where can I safely get this legacy code under test?).",
   "keywords": [
     "agent-skills",
     "skills",
@@ -16,7 +16,13 @@
     "pre-mortem",
     "git-history",
     "adr",
-    "code-archaeology"
+    "code-archaeology",
+    "contract-drift",
+    "config-drift",
+    "openapi",
+    "legacy-code",
+    "characterization-tests",
+    "seams"
   ],
   "homepage": "https://github.com/Aminul1993/change-forensics#readme",
   "bugs": {

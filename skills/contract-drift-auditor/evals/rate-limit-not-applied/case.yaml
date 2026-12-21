@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: rate-limit-not-applied
+expected_outcome: |
+  A short answer: no. The API reads RATE_LIMIT_PER_MINUTE (api/settings.py) with a silent default of 600, and nothing
+  reads COURIER_RATE_LIMIT_PER_MIN, so the ConfigMap value, the .env.example entry and the docs describe a setting
+  that does nothing. Confirmed Drift, rated HIGH or above, with risk kept apart from confidence. The comment claiming
+  the platform team provisions the variable is treated as an unverified claim, and no file is edited.
+context:
+  scaffold_script: place-files.sh

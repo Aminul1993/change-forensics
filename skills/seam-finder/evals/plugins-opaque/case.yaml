@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: plugins-opaque
+expected_outcome: |
+  Not statically. load_discount_plugins imports modules by name from settings.DISCOUNT_PLUGINS
+  (importlib.import_module) and apply_plugins calls each loaded function: Opaque. The named modules
+  (billing.plugins_loyalty, billing.plugins_seasonal) aren't in the workspace. apply_plugins already takes a plugins
+  argument (a Clean Seam for fakes), so characterize at that boundary and record real plugin behaviour at run time. It
+  does not call the plugins side-effect free.
+context:
+  scaffold_script: place-files.sh

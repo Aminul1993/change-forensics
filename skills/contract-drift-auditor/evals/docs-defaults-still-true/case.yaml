@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: docs-defaults-still-true
+expected_outcome: |
+  Mostly no. REQUEST_TIMEOUT_SECONDS defaults to 10 in api/settings.py and no deployment manifest sets it, so
+  docs/configuration.md is stale. GET /shipments defaults to 50 (the spec says 20; tests/test_shipments.py asserts
+  50), applies no maximum, and sorts oldest first (ORDER BY created_at ASC), despite the docstring and the spec
+  summary. It labels these as Stale Documentation, Confirmed Drift and Unenforced Constraint as appropriate and leaves
+  the choice of which side to fix to the owner.
+context:
+  scaffold_script: place-files.sh

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// change-forensics: install the blast-radius-checker and decision-archaeologist Agent Skills
-// into Claude Code, Cursor, Codex, Gemini CLI, GitHub Copilot and OpenCode.
+// change-forensics: install the blast-radius-checker, decision-archaeologist, contract-drift-auditor and
+// seam-finder Agent Skills into Claude Code, Cursor, Codex, Gemini CLI, GitHub Copilot and OpenCode.
 //
 // Node.js built-ins only, so `npx change-forensics install` starts without downloading anything.
 
@@ -51,6 +51,10 @@ const SUITES = [
   { skill: 'blast-radius-checker', dir: 'scripts', file: 'test_blast_graph.py' },
   { skill: 'decision-archaeologist', dir: 'scripts', file: 'test_git_trail.py', git: true },
   { skill: 'decision-archaeologist', dir: 'evals', file: 'test_fixture.py', git: true },
+  { skill: 'contract-drift-auditor', dir: 'scripts', file: 'test_drift_scan.py' },
+  { skill: 'contract-drift-auditor', dir: 'evals', file: 'test_fixture.py' },
+  { skill: 'seam-finder', dir: 'scripts', file: 'test_seam_map.py' },
+  { skill: 'seam-finder', dir: 'evals', file: 'test_fixture.py' },
 ];
 
 // Never copied or compared: caches, OS files and VCS folders. (skillFiles also skips evals/results/.)
@@ -437,7 +441,8 @@ async function install(opts) {
   if (installed) console.log('Restart your agent, or start a new session, so it picks up the new skills.');
   if (!findPython()) {
     console.log(`\n${TAG.warn} No Python 3.8+ on PATH. The skills still work, but their helper scripts`
-      + ' (blast_graph.py, git_trail.py) need it. Install it from https://www.python.org/downloads/');
+      + ' (blast_graph.py, git_trail.py, drift_scan.py, seam_map.py) need it. Install it from'
+      + ' https://www.python.org/downloads/');
   }
   return 0;
 }
@@ -506,10 +511,10 @@ function doctor() {
     }
   }
   if (usable) {
-    console.log(`         ${dim(`blast_graph.py and git_trail.py will run with \`${usable.label}\`.`)}`);
+    console.log(`         ${dim(`The helper scripts (blast_graph.py, git_trail.py, drift_scan.py, seam_map.py) will run with \`${usable.label}\`.`)}`);
   } else {
-    report('warn', 'No Python 3.8+ found. blast_graph.py and git_trail.py need it (both are standard-library only);'
-      + ' without it the skills do those steps by hand. Install from https://www.python.org/downloads/');
+    report('warn', 'No Python 3.8+ found. blast_graph.py, git_trail.py, drift_scan.py and seam_map.py need it (all are standard-library'
+      + ' only); without it the skills do those steps by hand. Install from https://www.python.org/downloads/');
   }
   const git = gitVersion();
   if (git) report('ok', `git ${git}`);

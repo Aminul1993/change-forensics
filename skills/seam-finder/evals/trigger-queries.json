@@ -1,0 +1,22 @@
+[
+  {"query": "I have to change the tax rules in this 600-line process_order() function and there are zero tests. how do I get it under test without breaking everything?", "should_trigger": true},
+  {"query": "where can I add characterization tests around the legacy InvoiceRun class before I refactor it?", "should_trigger": true},
+  {"query": "what would I need to mock to unit test sync_inventory()? it seems to call the db, an http api and the clock", "should_trigger": true},
+  {"query": "find the seams in billing/legacy_payments.py, I want to inject the gateway instead of hitting it directly", "should_trigger": true},
+  {"query": "how do I test this module without it connecting to postgres the moment I import it?", "should_trigger": true},
+  {"query": "is utils/pricing.py safe to unit test as is or does it have hidden side effects?", "should_trigger": true},
+  {"query": "our Java OrderService news up its repositories and calls System.currentTimeMillis everywhere. what's the least invasive way to get tests around it?", "should_trigger": true},
+  {"query": "this Go handler calls time.Now and http.Get inline. where can I introduce seams so I can pin its behaviour before changing it?", "should_trigger": true},
+  {"query": "before touching checkout.js, which parts can I test right now and which need a small extraction first?", "should_trigger": true},
+  {"query": "map the side effects in the reports module so I know what to fake before writing golden master tests", "should_trigger": true},
+  {"query": "write unit tests for billing/pricing.py", "should_trigger": false},
+  {"query": "refactor process_order() into smaller functions and add dependency injection", "should_trigger": false},
+  {"query": "if I remove the legacy_ref column from orders, what breaks?", "should_trigger": false},
+  {"query": "why does the invoice run call datetime.now() twice? who added the second call?", "should_trigger": false},
+  {"query": "the payment retry loop is hanging in production right now, help me debug it", "should_trigger": false},
+  {"query": "explain how the monthly invoice run works, step by step", "should_trigger": false},
+  {"query": "set up pytest and coverage reporting in this repo", "should_trigger": false},
+  {"query": "review this PR that adds a mailer parameter to send_receipt", "should_trigger": false},
+  {"query": "do the env vars our code reads match .env.example?", "should_trigger": false},
+  {"query": "what's the difference between a mock, a stub and a fake? just conceptually", "should_trigger": false}
+]
