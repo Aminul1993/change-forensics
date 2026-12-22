@@ -1,5 +1,6 @@
 # change-forensics
 
+[![npm](https://img.shields.io/npm/v/change-forensics)](https://www.npmjs.com/package/change-forensics)
 [![GitHub Release](https://img.shields.io/github/v/release/Aminul1993/change-forensics)](https://github.com/Aminul1993/change-forensics/releases/latest)
 [![License](https://img.shields.io/github/license/Aminul1993/change-forensics)](LICENSE)
 [![Tests](https://github.com/Aminul1993/change-forensics/actions/workflows/test.yml/badge.svg)](https://github.com/Aminul1993/change-forensics/actions/workflows/test.yml)
@@ -155,10 +156,10 @@ The skills appear as `change-forensics:blast-radius-checker`, `change-forensics:
 
 ```bash
 git submodule add https://github.com/Aminul1993/change-forensics vendor/change-forensics
-git -C vendor/change-forensics checkout v1.0.0
+git -C vendor/change-forensics checkout v1.0.1
 node vendor/change-forensics/cli/index.mjs install --providers=claude,cursor --scope=project
 git add .gitmodules vendor/change-forensics .claude/skills .cursor/skills
-git commit -m "Add change-forensics v1.0.0"
+git commit -m "Add change-forensics v1.0.1"
 ```
 
 The installed copies are ordinary files in your repo, so teammates get them from a normal clone. To upgrade, check out a newer tag in the submodule, run `node vendor/change-forensics/cli/index.mjs update --scope=project`, and commit the result.

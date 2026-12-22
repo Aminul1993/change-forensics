@@ -1,6 +1,6 @@
 {
   "name": "change-forensics",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Five read-only skills for changing code you didn't write. blast-radius-checker traces every system and person that depends on what you're about to change, simulates how each fails (silent failures first) and gives a ship / don't-ship call. decision-archaeologist reconstructs why something is the way it is from git history, PRs, tickets, ADRs and chat, with every claim cited and labelled. contract-drift-auditor checks whether code, specs, docs, templates, manifests and migrations still agree, and labels every mismatch with its evidence. seam-finder maps side effects and seams in legacy code and plans how to get it under characterization tests before it changes. blindspot-detector checks whether a failure in the change would be noticed, and how fast: swallowed errors, branches with no telemetry, and alerts that can't fire or notify no one.",
   "author": {
     "name": "Aminul1993",

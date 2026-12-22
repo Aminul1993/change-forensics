@@ -183,6 +183,39 @@ class GitTrailTest(unittest.TestCase):
         self.assertEqual([h["subject"] for h in result["history"]], ["on", "off", "on again"])
         self.assertEqual(result["history"][1]["lines"], ["-ENABLED = True", "+ENABLED = False"])
 
+    def test_regex_is_rewritten_for_every_platform(self):
+        # git -G uses the system regex library; macOS's has no \s, \d, \w or \b, so they would silently match nothing.
+        cases = {
+            r"ENABLED\s*=": ("ENABLED[[:space:]]*=", [], True),
+            r"\d+\.\d+": (r"[0-9]+\.[0-9]+", [], True),
+            r"[\w.-]+@": ("[[:alnum:]_.-]+@", [], True),
+            r"[\s=]": ("[[:space:]=]", [], True),
+            r"\S+\W": ("[^[:space:]]+[^[:alnum:]_]", [], True),
+            r"(?:True|False)": ("(True|False)", [], True),
+            r"(?P<v>\d)": ("([0-9])", [], True),
+            r"a.*?b": ("a.*b", [], True),
+            r"(?i)enabled": ("enabled", ["--regexp-ignore-case"], True),
+            r"[[:space:]]+": ("[[:space:]]+", [], True),
+            r"\bLIMIT\b": ("LIMIT", [], False),
+            r"(?i)[\S]x": (r"[\S]x", ["--regexp-ignore-case"], False),
+        }
+        for given, expected in cases.items():
+            self.assertEqual(git_trail.git_regex(given), expected, given)
+
+    def test_word_boundaries_keep_their_meaning(self):
+        r = self.repo
+        r.commit("add v2 flag", {"f.py": "ENABLED_V2 = True\n"})
+        r.commit("add flag", {"f.py": "ENABLED_V2 = True\nENABLED = True\n"})
+        r.commit("flip v2", {"f.py": "ENABLED_V2 = False\nENABLED = True\n"})
+        r.commit("flip", {"f.py": "ENABLED_V2 = False\nENABLED = False\n"})
+        # git searches the broader "ENABLED"; only commits whose changed lines match \bENABLED\b are kept.
+        result = self.trail("f.py", regex=r"\bENABLED\b")
+        self.assertEqual([h["subject"] for h in result["history"]], ["add flag", "flip"])
+        self.assertEqual(result["history"][1]["lines"], ["-ENABLED = True", "+ENABLED = False"])
+        ignoring_case = self.trail("f.py", regex=r"(?i)\benabled =")
+        self.assertEqual([h["subject"] for h in ignoring_case["history"]], ["add flag", "flip"])
+        self.assertIn("--regexp-ignore-case", " ".join(git_trail.COMMANDS))
+
     def test_removed_sql_comment_lines_are_changes_not_headers(self):
         r = self.repo
         r.commit("add view", {"views.sql": "-- keep in sync with reports\nCREATE VIEW v AS SELECT 1;\n"})

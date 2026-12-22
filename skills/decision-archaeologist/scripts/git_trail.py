@@ -267,8 +267,107 @@ def diff_facts(rest, keep, needle=None):
     return lines, path, created, net
 
 
+# Shorthand classes as POSIX bracket expressions: (inside a bracket expression, on their own).
+POSIX_CLASSES = {"s": ("[:space:]", "[[:space:]]"), "d": ("0-9", "[0-9]"), "w": ("[:alnum:]_", "[[:alnum:]_]")}
+NEGATED_CLASSES = {"S": "[^[:space:]]", "D": "[^0-9]", "W": "[^[:alnum:]_]"}
+
+
+def git_regex(pattern):
+    """Rewrite a Python-style pattern as POSIX extended regex that `git log -G` reads the same on every platform.
+
+    git -G uses the operating system's regex library. glibc (Linux) and Git for Windows accept \\s, \\d, \\w and \\b,
+    but macOS does not, so ENABLED\\s*= silently matches nothing there. Returns (pattern for git, extra git options,
+    exact). Classes, lazy quantifiers, (?:...) and a leading (?i) are rewritten exactly. Word boundaries (\\b, \\B,
+    \\<, \\>) have no portable form, so they are dropped and exact is False: the caller then keeps only commits whose
+    changed lines match the original pattern. Anything else is passed through unchanged.
+    """
+    out, extra, exact = [], [], True
+    i, n = 0, len(pattern)
+    if pattern.startswith("(?i)"):
+        extra.append("--regexp-ignore-case")
+        i = 4
+    start = i
+    while i < n:
+        c = pattern[i]
+        nxt = pattern[i + 1] if i + 1 < n else ""
+        if c == "\\" and nxt:
+            if nxt in POSIX_CLASSES:
+                out.append(POSIX_CLASSES[nxt][1])
+            elif nxt in NEGATED_CLASSES:
+                out.append(NEGATED_CLASSES[nxt])
+            elif nxt in "bB<>":
+                exact = False
+            elif nxt == "A":
+                out.append("^")
+            elif nxt in "Zz":
+                out.append("$")
+            elif nxt == "t":
+                out.append("\t")
+            else:
+                out.append(c + nxt)
+            i += 2
+        elif c == "[":
+            i = bracket(pattern, i, out)
+            if i < 0:
+                return pattern[start:], extra, False
+        elif c == "(" and pattern.startswith("(?:", i):
+            out.append("(")
+            i += 3
+        elif c == "(" and re.match(r"\(\?P<\w+>", pattern[i:]):
+            out.append("(")
+            i += len(re.match(r"\(\?P<\w+>", pattern[i:]).group(0))
+        elif c in "*+?}" and nxt == "?":
+            out.append(c)  # a lazy quantifier finds a match exactly when the greedy one does
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out), extra, exact
+
+
+def bracket(pattern, i, out):
+    """Copy the bracket expression that starts at pattern[i] into out, rewriting \\s, \\d, \\w and escaped
+    punctuation (a backslash is a literal character inside a POSIX bracket). Returns the index after it, or -1 when
+    it holds something with no portable form."""
+    j, n = i + 1, len(pattern)
+    out.append("[")
+    if j < n and pattern[j] == "^":
+        out.append("^")
+        j += 1
+    if j < n and pattern[j] == "]":
+        out.append("]")
+        j += 1
+    while j < n and pattern[j] != "]":
+        c = pattern[j]
+        if c == "[" and pattern.startswith("[:", j):
+            end = pattern.find(":]", j + 2)
+            if end < 0:
+                return -1
+            out.append(pattern[j:end + 2])
+            j = end + 2
+        elif c == "\\" and j + 1 < n:
+            nxt = pattern[j + 1]
+            if nxt in POSIX_CLASSES:
+                out.append(POSIX_CLASSES[nxt][0])
+            elif nxt == "t":
+                out.append("\t")
+            elif nxt in ".+*?(){}|$/&~#,:;=!@%'\"<>_":
+                out.append(nxt)
+            else:
+                return -1  # \S, \D, \W, \], \\, \^, \- and the like inside a class
+            j += 2
+        else:
+            out.append(c)
+            j += 1
+    if j >= n:
+        return -1
+    out.append("]")
+    return j + 1
+
+
 def history(top, mode, path, needle, rev, since, kind):
     keep = lambda s: True
+    exact = True
     if mode == "line":
         start, _, end = needle.partition(",")
         args = ["log", "-L%s,%s:%s" % (int(start), int(end or start), path), FMT, "--no-ext-diff"]
@@ -277,12 +376,14 @@ def history(top, mode, path, needle, rev, since, kind):
             keep = lambda s: needle in s
             args = ["log", "-S" + needle, "-p", "-U0", FMT, "--no-ext-diff"]
         else:
+            git_pattern, extra, exact = git_regex(needle)
             try:
                 pattern = re.compile(needle)
                 keep = lambda s: bool(pattern.search(s))
             except re.error:
                 keep = lambda s: False
-            args = ["log", "-G" + needle, "-p", "-U0", FMT, "--no-ext-diff"]
+                exact = True  # nothing to re-check against; keep whatever git found
+            args = ["log"] + extra + ["-G" + git_pattern, "-p", "-U0", FMT, "--no-ext-diff"]
         if kind != "tree":
             args.insert(1, "--follow")
     if since:
@@ -296,6 +397,8 @@ def history(top, mode, path, needle, rev, since, kind):
             c.pop("rest"), keep, needle if mode == "string" else None)
         if mode == "string":
             c["net"] = net
+    if not exact:  # git searched a broader pattern; keep the commits the real one matches
+        commits = [c for c in commits if c["lines"]]
     return commits
 
 
@@ -482,7 +585,8 @@ def main(argv=None):
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--line", help="N or N,M")
     g.add_argument("--string", help="exact text to trace")
-    g.add_argument("--regex", help="pattern for added or removed lines (POSIX extended, as git -G)")
+    g.add_argument("--regex", help="pattern for added or removed lines (git -G; \\s, \\d, \\w and \\b are rewritten "
+                                   "so the search works the same on macOS, Linux and Windows)")
     g.add_argument("--commit", help="a commit to locate")
     p.add_argument("-C", dest="repo", default=".", help="repository folder (default: current folder)")
     p.add_argument("--target", help="branch to check landing against (default: origin/HEAD, else main or master)")

@@ -19,7 +19,7 @@ Add `--format='%h %ad %an | %s' --date=short` to any `git log` for compact outpu
 | A function or class | `git log -L:<name>:<file> -s` | Fast. |
 | A line, want its last real edit | `git blame -w -M -C -L <n>,<n> <file>` | `-w -M -C` skips whitespace changes and moved lines. It is still only the last touch. |
 | A string, want when it was added or removed | `git_trail.py <file> --string '<text>'` or `git log -S '<text>' --reverse -- <file>` | Always give a path: without one this can take minutes on a large repo. |
-| A setting that may have flipped | `git_trail.py <file> --regex '<pattern>'` or `git log -G '<regex>' --reverse -p -U0 -- <file>` | Shows every change. `-S` misses edits that keep the count the same, such as `True` to `False`. |
+| A setting that may have flipped | `git_trail.py <file> --regex '<pattern>'` or `git log -G '<regex>' --reverse -p -U0 -- <file>` | Shows every change. `-S` misses edits that keep the count the same, such as `True` to `False`. `git log -G` uses the system's regex library: on macOS `\s`, `\d`, `\w` and `\b` silently match nothing, so by hand write `[[:space:]]`, `[0-9]`, `[[:alnum:]_]`. `git_trail.py` rewrites them for you. |
 | A file that moved | `git log --follow --reverse -- <file>` | One file at a time. If the oldest commit created the file, its earlier history may be under another path. |
 | Code that moved between files | `git blame -C -C -L <n>,<n> <file>` | Finds the file it was copied from. Slow on big files. |
 | Something deleted | `git log --diff-filter=D --name-only -- '<glob>'` | Then `git show <sha>^:<path>` for its last content. |
