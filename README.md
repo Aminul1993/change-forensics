@@ -1,5 +1,9 @@
 # change-forensics
 
+[![GitHub Release](https://img.shields.io/github/v/release/Aminul1993/change-forensics)](https://github.com/Aminul1993/change-forensics/releases/latest)
+[![License](https://img.shields.io/github/license/Aminul1993/change-forensics)](LICENSE)
+[![Tests](https://github.com/Aminul1993/change-forensics/actions/workflows/test.yml/badge.svg)](https://github.com/Aminul1993/change-forensics/actions/workflows/test.yml)
+
 Five Agent Skills for changing code you didn't write.
 
 - **blast-radius-checker** answers *"what breaks if I change this?"* before the change ships.

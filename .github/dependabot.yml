@@ -1,0 +1,12 @@
+# Keeps the actions in .github/workflows/ up to date: one grouped pull request a week.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
