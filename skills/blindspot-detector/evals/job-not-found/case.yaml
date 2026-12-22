@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: job-not-found
+expected_outcome: |
+  There is no sync_refunds in the workspace. The answer says so, lists where it looked, doesn't audit a
+  different job as if it were the one asked about, and suggests a next step (another repository or branch, or the
+  right name).
+context:
+  scaffold_script: place-files.sh

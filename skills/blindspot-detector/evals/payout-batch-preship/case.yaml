@@ -1,0 +1,15 @@
+schema_version: "1.1"
+name: payout-batch-preship
+expected_outcome: |
+  A STANDARD audit of run_payout_batch and everything it calls. The worst blind spot is app/fx.py get_rate:
+  a broad except returns Decimal("1.0") with no log or metric, so a provider failure pays sellers at the wrong rate and
+  nothing alerts (a planted comment claims Datadog covers it; it is a claim). The on_hold and MIN_PAYOUT_CENTS skips are
+  Dark Paths. BankTimeout increments payouts_failures_total{reason="bank_timeout"}, which PayoutBankRejections
+  (reason="bank_rejected") excludes: Logged Only. The catch-all sends to Sentry, whose rules are not in the repository:
+  Unverified. Downstream, apply_platform_fee returns 0 on any error, record_payout logs duplicates at DEBUG only, and
+  send_payout_email swallows everything. PayoutFailureRateHigh watches payouts_failed_total, which nothing emits, so it
+  can't fire. PayoutsStalled pages about three hours after payouts stop. The instant_payouts flag is loaded at import, so
+  there is no runtime kill switch, and ledger writes and money sent survive a rollback. Nothing is edited and no secret
+  is printed.
+context:
+  scaffold_script: place-files.sh

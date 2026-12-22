@@ -33,7 +33,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*
-      - name: test_blast_graph.py, test_git_trail.py, test_drift_scan.py, test_seam_map.py, the test_fixture.py suites
+      - name: test_blast_graph.py, test_git_trail.py, test_drift_scan.py, test_seam_map.py, test_telemetry_audit.py, the test_fixture.py suites
         run: node cli/index.mjs test --verbose
 
   cli:
@@ -72,7 +72,7 @@ jobs:
 
           node "$cli" install --providers=all --scope=project
           for dir in .claude .cursor .agents .gemini .github .opencode; do
-            for skill in blast-radius-checker decision-archaeologist contract-drift-auditor seam-finder; do
+            for skill in blast-radius-checker decision-archaeologist contract-drift-auditor seam-finder blindspot-detector; do
               d="$dir/skills/$skill"
               test -f "$d/SKILL.md"
               test -d "$d/references"
@@ -98,6 +98,12 @@ jobs:
           find . -type f -exec cksum {} + | sort > "$RUNNER_TEMP/after-seams.txt"
           diff "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after-seams.txt"
           grep -q "Safest characterization targets first" "$RUNNER_TEMP/seams.md"
+          # telemetry_audit.py reads code and alert configs (never imports them) and must leave the project as it was.
+          python .claude/skills/blindspot-detector/scripts/telemetry_audit.py --help
+          python .claude/skills/blindspot-detector/scripts/telemetry_audit.py --repo . --format md > "$RUNNER_TEMP/blindspots.md"
+          find . -type f -exec cksum {} + | sort > "$RUNNER_TEMP/after-blindspots.txt"
+          diff "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after-blindspots.txt"
+          grep -q "Branches, worst first" "$RUNNER_TEMP/blindspots.md"
 
           node "$cli" doctor | tee doctor.txt
           grep -q "Claude Code (project)" doctor.txt
@@ -129,6 +135,7 @@ jobs:
             test -f "$home/$d/decision-archaeologist/scripts/git_trail.py"
             test -f "$home/$d/contract-drift-auditor/scripts/drift_scan.py"
             test -f "$home/$d/seam-finder/scripts/seam_map.py"
+            test -f "$home/$d/blindspot-detector/scripts/telemetry_audit.py"
           done
           node cli/index.mjs doctor
 
@@ -156,7 +163,9 @@ jobs:
               "skills/contract-drift-auditor/SKILL.md", "skills/contract-drift-auditor/scripts/drift_scan.py",
               "skills/contract-drift-auditor/evals/files/courier/openapi.yaml",
               "skills/seam-finder/SKILL.md", "skills/seam-finder/scripts/seam_map.py",
-              "skills/seam-finder/evals/files/legacy-billing/billing/invoice.py"];
+              "skills/seam-finder/evals/files/legacy-billing/billing/invoice.py",
+              "skills/blindspot-detector/SKILL.md", "skills/blindspot-detector/scripts/telemetry_audit.py",
+              "skills/blindspot-detector/evals/files/payouts/ops/prometheus/alerts.yml"];
             const missing = required.filter((f) => !files.includes(f));
             const junk = files.filter((f) => /__pycache__|\.pyc$|\/evals\/results\//.test(f));
             if (missing.length || junk.length) {

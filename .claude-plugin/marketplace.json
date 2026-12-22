@@ -5,17 +5,17 @@
     "name": "Aminul1993"
   },
   "metadata": {
-    "description": "blast-radius-checker, decision-archaeologist, contract-drift-auditor and seam-finder: what breaks if I change this, why is it like this, do the code and its contracts still agree, and where can I safely get it under test."
+    "description": "blast-radius-checker, decision-archaeologist, contract-drift-auditor, seam-finder and blindspot-detector: what breaks if I change this, why is it like this, do the code and its contracts still agree, where can I safely get it under test, and would we notice if it failed in production."
   },
   "plugins": [
     {
       "name": "change-forensics",
       "source": "./",
-      "description": "Read-only impact analysis before a change ships, cited decision history for code that already exists, evidence-labelled drift audits of specs, docs and config, and seam maps for getting legacy code under test.",
+      "description": "Read-only impact analysis before a change ships, cited decision history for code that already exists, evidence-labelled drift audits of specs, docs and config, seam maps for getting legacy code under test, and observability audits that find failures nobody would notice.",
       "version": "1.0.0",
       "category": "development",
       "homepage": "https://github.com/Aminul1993/change-forensics",
-      "tags": ["impact-analysis", "blast-radius", "git-history", "adr", "contract-drift", "legacy-code", "skills"]
+      "tags": ["impact-analysis", "blast-radius", "git-history", "adr", "contract-drift", "legacy-code", "observability", "skills"]
     }
   ]
 }

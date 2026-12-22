@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: exporter-go
+expected_outcome: |
+  Probably not. exportDay returns nil when os.Create fails, so no file is written and the run reports
+  success. rows.Scan errors are skipped with continue, and the errors from w.Write and file.Close are discarded (and
+  w.Flush is never followed by w.Error). When exportDay does return an error, main only logs export_failed with
+  log.Printf and exits 0, so cron sees success, and no alert matches export_failed (the only log alarm is for
+  payout_failed). Nothing records that the export ran. Checklist: return the errors, exit non-zero, count rows and
+  record a last-success time with a staleness alert.
+context:
+  scaffold_script: place-files.sh

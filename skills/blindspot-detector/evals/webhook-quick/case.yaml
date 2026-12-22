@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: webhook-quick
+expected_outcome: |
+  A QUICK answer: no. markPaid(...).catch(() => {}) drops the error, so the ledger keeps the payout unpaid
+  and nothing records it. A body that fails to parse is answered 200, so the bank never retries and the event is lost.
+  The StatsD counters (payouts.webhook.*) and the Sentry report on markReturned are Unverified: the Datadog monitors
+  live in a Terraform module outside the repository and no Sentry alert rules are in it. verifySignature's catch
+  returns false, but the caller counts that as an invalid signature, so it is not the blind spot. Short answer, no
+  secret printed.
+context:
+  scaffold_script: place-files.sh

@@ -1,0 +1,5 @@
+# Feature flags for the payouts service. app/flags.py reads this file.
+instant_payouts:
+  enabled: false
+  owner: payouts
+  note: Instant payouts through the bank's /payouts/instant endpoint (PAY-388).

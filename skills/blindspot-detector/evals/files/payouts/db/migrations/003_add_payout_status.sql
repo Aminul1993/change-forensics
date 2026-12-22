@@ -1,0 +1,2 @@
+ALTER TABLE payouts ADD COLUMN status TEXT NOT NULL DEFAULT 'sent';
+ALTER TABLE payouts ADD COLUMN return_reason TEXT;

@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: alert-cannot-fire
+expected_outcome: |
+  No, not as written. ops/prometheus/alerts.yml divides rate(payouts_failed_total) by
+  rate(payouts_processed_total), but app/telemetry.py defines Counter("payouts_failures"), exported as
+  payouts_failures_total. With the numerator missing the expression returns nothing and the alert never fires. The
+  Grafana panel "Failures by reason" queries the same old name and shows no data. The fix is to query
+  payouts_failures_total; the answer suggests it without editing, and notes the old name could still come from another
+  service, so the live series should be checked first.
+context:
+  scaffold_script: place-files.sh

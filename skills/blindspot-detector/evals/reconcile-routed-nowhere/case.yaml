@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: reconcile-routed-nowhere
+expected_outcome: |
+  Nobody. reconcile increments payouts_recon_mismatches_total and logs recon_mismatch. The
+  ReconciliationMismatch alert watches the counter, but it carries team: payouts-legacy, and the first matching
+  Alertmanager route sends that team to the "null" receiver, which has no notification config (the comment cites PAY-412,
+  a migration). severity: page doesn't help because the first matching route wins. The recon_mismatch log isn't
+  alerted either: the only log alarm matches payout_failed. So the branch is Logged Only. No file edited, no secret
+  printed.
+context:
+  scaffold_script: place-files.sh

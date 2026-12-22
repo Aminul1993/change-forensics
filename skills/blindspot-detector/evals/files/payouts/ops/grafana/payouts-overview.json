@@ -1,0 +1,28 @@
+{
+  "title": "Payouts overview",
+  "uid": "payouts-overview",
+  "schemaVersion": 39,
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Payouts sent per hour",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "targets": [{"refId": "A", "expr": "sum(increase(payouts_processed_total[1h]))"}]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Failures by reason",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "targets": [{"refId": "A", "expr": "sum by (reason) (increase(payouts_failed_total[1h]))"}]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Batch duration p95",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "targets": [{"refId": "A", "expr": "histogram_quantile(0.95, sum by (le) (rate(payout_batch_duration_seconds_bucket[1h])))"}]
+    }
+  ]
+}

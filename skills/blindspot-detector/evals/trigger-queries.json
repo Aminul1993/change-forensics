@@ -1,0 +1,22 @@
+[
+  {"query": "we're shipping the new FX provider in the payout worker tomorrow. if it starts failing in prod, will we even notice?", "should_trigger": true},
+  {"query": "is the billing reconciliation job monitored? which alert would fire if it silently stopped matching rows?", "should_trigger": true},
+  {"query": "before I deploy this change to the payment webhook handler, check whether any errors in it get swallowed without logging", "should_trigger": true},
+  {"query": "our PayoutFailureRateHigh alert never fires. can it actually fire with the metrics the code emits?", "should_trigger": true},
+  {"query": "pre-deploy observability check for the sync worker: logs, metrics, alerts, and can we kill it without a redeploy?", "should_trigger": true},
+  {"query": "if exporter/main.go fails at 3am, does anyone get paged, and how long until they find out?", "should_trigger": true},
+  {"query": "find the silent failures in the order pipeline before we ship the refactor: except pass, empty catches, fallbacks to 0", "should_trigger": true},
+  {"query": "does our prometheus alerting actually cover the new retry branch in charge_customer(), or only the old error code?", "should_trigger": true},
+  {"query": "we're turning on the instant_payouts flag next week. can we switch it off fast if it misbehaves, and would we know it was misbehaving?", "should_trigger": true},
+  {"query": "audit this legacy data pipeline for blind spots: which failure paths have no telemetry or no alert?", "should_trigger": true},
+  {"query": "add structured logging and a prometheus counter to the payout worker", "should_trigger": false},
+  {"query": "write a Prometheus alert rule that fires when the error rate goes over 5%", "should_trigger": false},
+  {"query": "payouts are failing in production right now, help me find the root cause from these logs", "should_trigger": false},
+  {"query": "if I rename the payouts.total_amount column, what breaks?", "should_trigger": false},
+  {"query": "why was the reconciliation alert routed to the null receiver? who decided that?", "should_trigger": false},
+  {"query": "set up a Grafana dashboard for our API latency", "should_trigger": false},
+  {"query": "do the env vars in .env.example match what the code reads?", "should_trigger": false},
+  {"query": "where can I put characterization tests around run_payout_batch before refactoring it?", "should_trigger": false},
+  {"query": "review this PR for code style and naming", "should_trigger": false},
+  {"query": "explain the difference between logs, metrics and traces, conceptually", "should_trigger": false}
+]

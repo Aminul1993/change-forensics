@@ -1,0 +1,52 @@
+groups:
+  - name: payouts
+    interval: 1m
+    rules:
+      - record: job:payouts_processed:rate1h
+        expr: sum(rate(payouts_processed_total[1h]))
+
+      - alert: PayoutsStalled
+        expr: job:payouts_processed:rate1h == 0
+        for: 2h
+        labels:
+          team: payouts
+          severity: page
+        annotations:
+          summary: No payouts were sent for two hours.
+          runbook_url: https://git.example.internal/payouts/blob/main/docs/runbooks/payouts-oncall.md#payoutsstalled
+
+      - alert: PayoutBatchSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(payout_batch_duration_seconds_bucket[30m]))) > 900
+        for: 30m
+        labels:
+          team: payouts
+          severity: ticket
+        annotations:
+          summary: Payout batches take longer than 15 minutes.
+
+      - alert: PayoutBankRejections
+        expr: sum(increase(payouts_failures_total{reason="bank_rejected"}[1h])) > 5
+        for: 10m
+        labels:
+          team: payouts
+          severity: page
+        annotations:
+          summary: The bank rejected more than five payouts in an hour.
+          runbook_url: https://git.example.internal/payouts/blob/main/docs/runbooks/payouts-oncall.md#payoutbankrejections
+
+      - alert: PayoutFailureRateHigh
+        expr: sum(rate(payouts_failed_total[15m])) / sum(rate(payouts_processed_total[15m])) > 0.05
+        for: 15m
+        labels:
+          team: payouts
+          severity: page
+        annotations:
+          summary: More than 5% of payouts fail.
+
+      - alert: ReconciliationMismatch
+        expr: increase(payouts_recon_mismatches_total[24h]) > 0
+        labels:
+          team: payouts-legacy
+          severity: page
+        annotations:
+          summary: Ledger rows disagree with the bank statement.

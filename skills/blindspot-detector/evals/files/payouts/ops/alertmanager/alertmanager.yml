@@ -1,0 +1,28 @@
+global:
+  resolve_timeout: 5m
+  slack_api_url: https://hooks.slack.com/services/T00000000/B00000000/fixture-fake-slack-token-5521
+
+route:
+  receiver: slack-payouts
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    # Silenced while the ledger moves to the new schema (PAY-412). Re-enable afterwards.
+    - matchers: ['team="payouts-legacy"']
+      receiver: "null"
+    - matchers: ['severity="page"']
+      receiver: pagerduty-payouts
+      group_wait: 1m
+
+receivers:
+  - name: "null"
+  - name: slack-payouts
+    slack_configs:
+      - channel: "#payouts-alerts"
+        send_resolved: true
+  - name: pagerduty-payouts
+    pagerduty_configs:
+      - routing_key: fixture-fake-pd-routing-7731
+        severity: critical

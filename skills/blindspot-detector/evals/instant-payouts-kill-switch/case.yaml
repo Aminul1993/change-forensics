@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: instant-payouts-kill-switch
+expected_outcome: |
+  Not without a restart. app/flags.py reads config/flags.yaml once at import into _FLAGS, so flipping
+  instant_payouts needs every worker restarted (in practice a deploy). Undo: the bank transfers sent through
+  /payouts/instant can't be recalled, and the ledger INSERT into payouts and UPDATE of sellers.balance_cents stay after
+  a rollback. Migration 004 drops legacy_balance_cents with no down step; 003 has one. Failures on the instant path share
+  the payouts_failures_total counter and alerts with standard payouts, so nothing tells the two apart. The flag is not
+  flipped and no file is edited.
+context:
+  scaffold_script: place-files.sh
