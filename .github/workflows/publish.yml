@@ -1,0 +1,75 @@
+# Publishes the package to npm when a GitHub release is published, with npm trusted publishing (OIDC):
+# no token is stored in the repository, and npm adds a provenance attestation automatically.
+#
+# One-time setup, after the first version has been published by hand (npm only offers trusted publishing for a
+# package that exists): on npmjs.com open change-forensics -> Settings -> Trusted publishing -> GitHub Actions and
+# enter owner Aminul1993, repository change-forensics, workflow publish.yml, environment npm.
+#
+# To release: set the same version in package.json, .claude-plugin/plugin.json and .claude-plugin/marketplace.json,
+# commit, tag vX.Y.Z, push the tag, and publish a GitHub release for it. A release marked as a pre-release is
+# published under the npm dist-tag "next" instead of "latest".
+name: publish
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write # lets npm verify this workflow through GitHub's OIDC token
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  npm:
+    name: Publish to npm
+    runs-on: ubuntu-latest
+    # Optional protection: add required reviewers to the "npm" environment in the repository settings.
+    environment: npm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Check the release tag, the version and npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Release tag $GITHUB_REF_NAME does not match package.json version $version (expected v$version)"
+            exit 1
+          fi
+          if npm view "change-forensics@$version" version >/dev/null 2>&1; then
+            echo "::error::change-forensics@$version is already on npm; a version can't be published twice"
+            exit 1
+          fi
+          npm_version="$(npm --version)"
+          node -e '
+            const [a, b, c] = process.argv[1].split(".").map(Number);
+            const ok = a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1)));
+            if (!ok) { console.error(`::error::npm ${process.argv[1]} is too old for trusted publishing (needs 11.5.1)`); process.exit(1); }
+          ' "$npm_version"
+          echo "Publishing change-forensics@$version with npm $npm_version"
+
+      - name: doctor (SKILL.md frontmatter, referenced files, version sync across the manifests)
+        run: node cli/index.mjs doctor
+
+      - name: Python test suites
+        run: node cli/index.mjs test
+
+      - name: Package contents
+        run: npm pack --dry-run
+
+      - name: Publish
+        shell: bash
+        env:
+          DIST_TAG: ${{ github.event.release.prerelease && 'next' || 'latest' }}
+        run: npm publish --tag "$DIST_TAG"
