@@ -81,7 +81,8 @@ A blocker is a reason a function can't be put under test as it stands. The scann
 
 ## From sites to functions and modules
 
-- **Isolation** of a function is `pure` (no site reached at all) or the worst tier among its own sites and everything it calls, followed through the call graph (`transitive_effects`). Calls the scanner can't resolve, such as into libraries or code outside the analysed folder, are not followed.
+- **Isolation** of a function is `pure` (no site reached at all) or the worst tier among its own sites and everything it calls, followed through the call graph (`transitive_effects`).
+- **Unresolved calls**: in Python, a call into imported code the scanner didn't read is an `unresolved` site, never nothing. That covers a library it doesn't classify (`acme_mailer.deliver(...)`, `Client().messages.create(...)`), a project module outside the paths you passed in, a file that failed to parse, a method a class inherits from a library (`Order.objects.filter(...)`), and an object another module builds by such a call. Each carries its reason, and the plan starts with a step to read them. It is a Preprocessing Seam, because it can be patched where the module looks it up, but whether it touches the outside world is unknown, so a function that reaches one is never `pure`. Standard-library calls the tables don't list, and a few libraries that do no I/O of their own (`numpy`, `pydantic`, `attrs`, `dateutil`, `yaml`), are taken to have no effect; building an object (`Client()`) is not a site, what is later called on it is. A call made while a module loads into unread code makes the module `needs setup`.
 - **Import status** says what importing the function's module runs, including the analysed modules it imports: `importable`, `needs setup` (an environment variable, a data file, a clock read: provide it in the test environment) or `blocked` (a connection, a network call or a singleton built at import: extract it first). It is reported apart from isolation, so a pure function in a module that reads a file at import still counts as pure.
 - **Cycles**: functions that call each other share every effect any of them reaches. Characterize the cycle from its entry point and treat it as one unit.
 - **Collaborators**: a call on an injected object whose effect is unknown (`notifier.notify(order)`) is a `collaborator` site. With a Clean Seam it only needs a fake. A call on a value argument (`order.total()`) isn't a site.
@@ -95,8 +96,8 @@ The safest target is not always the useful one. Check that the target actually c
 ## What static analysis can't see
 
 - Anything decided at run time: which class a factory returns, which plugin a configured name loads, monkeypatching done elsewhere, decorators that replace functions, dependency-injection containers configured in code the scanner didn't read.
-- What library calls really do. Effects are recognised by name, so an unfamiliar database driver or HTTP client may be missed, and a library class whose constructor connects (most don't) may be under-rated.
-- Effects hidden in callees outside the analysed folder, including another package in the same repository you didn't pass in.
-- For JavaScript, TypeScript, Go and Java, anything that the patterns don't cover. Calls are resolved within a file (within a package for Go).
+- What library calls really do. Effects are recognised by name; in Python an unfamiliar library comes out `unresolved` rather than missed, but a library class whose constructor connects (most don't) may be under-rated, and so may a standard-library call the tables don't list.
+- What unresolved code does: open it, or the library's documentation, before you treat the site as harmless or as a real effect.
+- For JavaScript, TypeScript, Go and Java, anything that the patterns don't cover. Calls are resolved within a file (within a package for Go), and calls into imported modules and packages are neither followed nor flagged, so a function in these languages shown as `pure` may still reach the outside world. The plan says so instead of promising a pure function.
 
 List these under "Could not analyse statically" in the report.

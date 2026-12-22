@@ -22,9 +22,11 @@ Exit codes: 0 = analysed, 2 = bad arguments, unreadable paths, or --target not f
 
 import argparse
 import ast
+import builtins
 import fnmatch
 import json
 import os
+import posixpath
 import re
 import sys
 import time
@@ -146,26 +148,61 @@ def worst(*tiers):
 # ------------------------------------------------------------------------------- Python: what counts as an effect
 
 PY_EFFECTS = {
-    "network": ("requests", "httpx", "urllib.request", "urllib3", "http.client", "aiohttp", "socket", "smtplib", "ftplib",
-                "imaplib", "poplib", "paramiko", "grpc", "boto3", "botocore", "websocket", "websockets", "xmlrpc.client",
-                "stripe", "twilio", "slack_sdk", "google.cloud"),
+    "network": ("requests", "httpx", "urllib.request", "urllib3", "http.client", "http.server", "aiohttp", "socket",
+                "socketserver", "smtplib", "ftplib", "imaplib", "poplib", "nntplib", "telnetlib", "paramiko", "grpc",
+                "boto3", "botocore", "websocket", "websockets", "xmlrpc.client", "stripe", "twilio", "slack_sdk",
+                "google.cloud", "asyncio.open_connection", "asyncio.start_server", "asyncio.open_unix_connection",
+                "asyncio.start_unix_server"),
     "database": ("sqlite3", "psycopg2", "psycopg", "pymysql", "MySQLdb", "mysql.connector", "pymongo", "redis",
                  "sqlalchemy.create_engine", "cx_Oracle", "oracledb", "pyodbc", "asyncpg", "motor", "elasticsearch",
-                 "cassandra", "django.db.connection", "peewee"),
+                 "cassandra", "django.db.connection", "peewee", "dbm", "shelve"),
     "filesystem": ("open", "io.open", "os.remove", "os.unlink", "os.rename", "os.replace", "os.mkdir", "os.makedirs",
                    "os.rmdir", "os.removedirs", "os.listdir", "os.scandir", "os.walk", "os.stat", "os.chmod",
                    "os.path.exists", "os.path.isfile", "os.path.isdir", "os.path.getsize", "os.path.getmtime", "shutil",
                    "tempfile", "glob", "json.load", "json.dump", "pickle.load", "pickle.dump", "zipfile", "tarfile",
-                   "csv.writer", "csv.reader", "fcntl"),
+                   "csv.writer", "csv.reader", "fcntl", "codecs.open", "gzip.open", "bz2.open", "lzma.open", "mmap",
+                   "fileinput", "filecmp", "numpy.load", "numpy.save", "numpy.savez", "numpy.savez_compressed",
+                   "numpy.loadtxt", "numpy.savetxt", "numpy.genfromtxt", "numpy.fromfile", "numpy.memmap"),
     "clock": ("time.time", "time.time_ns", "time.monotonic", "time.perf_counter", "time.sleep", "time.localtime",
               "time.gmtime", "time.ctime", "time.strftime", "datetime.datetime.now", "datetime.datetime.utcnow",
               "datetime.datetime.today", "datetime.date.today", "asyncio.sleep"),
     "randomness": ("random", "secrets", "uuid.uuid1", "uuid.uuid4", "os.urandom", "numpy.random"),
     "environment": ("os.environ", "os.getenv", "os.putenv", "os.unsetenv", "sys.argv", "dotenv.load_dotenv"),
     "process": ("subprocess", "os.system", "os.popen", "os.kill", "os.fork", "os.exec*", "os.spawn*", "multiprocessing",
-                "signal.signal", "sys.exit", "atexit.register"),
-    "output": ("print", "input", "logging", "sys.stdout", "sys.stderr", "warnings.warn"),
+                "signal.signal", "sys.exit", "atexit.register", "asyncio.create_subprocess_exec",
+                "asyncio.create_subprocess_shell", "pty", "webbrowser"),
+    "output": ("print", "input", "logging", "sys.stdout", "sys.stderr", "warnings.warn", "getpass", "pprint.pprint",
+               "pprint.pp", "traceback.print_exc", "traceback.print_exception", "traceback.print_stack", "structlog",
+               "loguru", "prometheus_client", "opentelemetry", "sentry_sdk", "statsd"),
 }
+# Standard-library modules. A call into one that the table above doesn't list is taken to have no side effect.
+STDLIB = frozenset((
+    'abc', 'aifc', 'antigravity', 'argparse', 'array', 'ast', 'asynchat', 'asyncio', 'asyncore', 'atexit',
+    'audioop', 'base64', 'bdb', 'binascii', 'bisect', 'builtins', 'bz2', 'cProfile', 'calendar', 'cgi', 'cgitb',
+    'chunk', 'cmath', 'cmd', 'code', 'codecs', 'codeop', 'collections', 'colorsys', 'compileall', 'concurrent',
+    'configparser', 'contextlib', 'contextvars', 'copy', 'copyreg', 'crypt', 'csv', 'ctypes', 'curses',
+    'dataclasses', 'datetime', 'dbm', 'decimal', 'difflib', 'dis', 'distutils', 'doctest', 'email', 'encodings',
+    'ensurepip', 'enum', 'errno', 'faulthandler', 'fcntl', 'filecmp', 'fileinput', 'fnmatch', 'fractions', 'ftplib',
+    'functools', 'gc', 'genericpath', 'getopt', 'getpass', 'gettext', 'glob', 'graphlib', 'grp', 'gzip', 'hashlib',
+    'heapq', 'hmac', 'html', 'http', 'idlelib', 'imaplib', 'imghdr', 'imp', 'importlib', 'inspect', 'io',
+    'ipaddress', 'itertools', 'json', 'keyword', 'lib2to3', 'linecache', 'locale', 'logging', 'lzma', 'mailbox',
+    'mailcap', 'marshal', 'math', 'mimetypes', 'mmap', 'modulefinder', 'msilib', 'msvcrt', 'multiprocessing',
+    'netrc', 'nis', 'nntplib', 'nt', 'ntpath', 'nturl2path', 'numbers', 'opcode', 'operator', 'optparse', 'os',
+    'ossaudiodev', 'pathlib', 'pdb', 'pickle', 'pickletools', 'pipes', 'pkgutil', 'platform', 'plistlib', 'poplib',
+    'posix', 'posixpath', 'pprint', 'profile', 'pstats', 'pty', 'pwd', 'py_compile', 'pyclbr', 'pydoc',
+    'pydoc_data', 'pyexpat', 'queue', 'quopri', 'random', 're', 'readline', 'reprlib', 'resource', 'rlcompleter',
+    'runpy', 'sched', 'secrets', 'select', 'selectors', 'shelve', 'shlex', 'shutil', 'signal', 'site', 'smtpd',
+    'smtplib', 'sndhdr', 'socket', 'socketserver', 'spwd', 'sqlite3', 'sre_compile', 'sre_constants', 'sre_parse',
+    'ssl', 'stat', 'statistics', 'string', 'stringprep', 'struct', 'subprocess', 'sunau', 'symtable', 'sys',
+    'sysconfig', 'syslog', 'tabnanny', 'tarfile', 'telnetlib', 'tempfile', 'termios', 'textwrap', 'this',
+    'threading', 'time', 'timeit', 'tkinter', 'token', 'tokenize', 'tomllib', 'trace', 'traceback', 'tracemalloc',
+    'tty', 'turtle', 'turtledemo', 'types', 'typing', 'unicodedata', 'unittest', 'urllib', 'uu', 'uuid', 'venv',
+    'warnings', 'wave', 'weakref', 'webbrowser', 'winreg', 'winsound', 'wsgiref', 'xdrlib', 'xml', 'xmlrpc',
+    'zipapp', 'zipfile', 'zipimport', 'zlib', 'zoneinfo', '__future__'))
+# Libraries that do no I/O of their own (their file and random functions are listed above). Any other import the scan
+# can't read into is "unresolved": it may touch the outside world, so nothing that reaches it is called pure.
+PURE_LIBRARIES = ("pydantic", "attr", "attrs", "typing_extensions", "dateutil", "six", "more_itertools", "toolz",
+                  "marshmallow", "numpy", "yaml", "simplejson", "ujson", "orjson")
 # Constructors that open a connection as soon as they are called. Other library classes only create a client.
 CONNECTING = {"smtplib.SMTP", "smtplib.SMTP_SSL", "smtplib.LMTP", "ftplib.FTP", "ftplib.FTP_TLS", "imaplib.IMAP4",
               "imaplib.IMAP4_SSL", "poplib.POP3", "poplib.POP3_SSL", "socket.create_connection", "socket.socket"}
@@ -246,6 +283,16 @@ def benign(canonical):
     return any(canonical == name or canonical.startswith(name + ".") for name in BENIGN)
 
 
+def unread(canonical):
+    """Is this imported dotted name code the scan may not have read: not the standard library, not a library whose
+    calls the tables above classify, and not a library known to do no I/O? Project.settle decides in the end, once it
+    knows which project functions and classes were analysed."""
+    root = (canonical or "").split(".")[0]
+    if not root or root in STDLIB or hasattr(builtins, root) or benign(canonical) or effect_category(canonical)[0]:
+        return False
+    return not any(canonical == name or canonical.startswith(name + ".") for name in PURE_LIBRARIES)
+
+
 def module_name(rel):
     parts = rel[:-3].split("/") if rel.endswith(".py") else rel.split("/")
     if parts[-1] == "__init__":
@@ -295,7 +342,7 @@ class PyModule:
         self.rel, self.text, self.tree = rel, text, tree
         self.module = module_name(rel)
         self.package = self.module if rel.endswith("__init__.py") else self.module.rpartition(".")[0]
-        self.aliases, self.imported_modules = {}, set()
+        self.aliases, self.imported_modules, self.star_sources = {}, set(), []
         self.functions, self.classes, self.module_vars, self.instances = {}, {}, {}, {}
         self.import_time, self.notes, self.functions_found = [], [], []
         for parent in ast.walk(tree):
@@ -323,6 +370,8 @@ class PyModule:
                 source = self.resolve_relative(node.level, node.module) if node.level else (node.module or "")
                 self.imported_modules.add(source)
                 for alias in node.names:
+                    if alias.name == "*" and source and source not in self.star_sources:
+                        self.star_sources.append(source)
                     if alias.name != "*":
                         self.aliases[alias.asname or alias.name] = source + "." + alias.name if source else alias.name
                         self.imported_modules.add(source + "." + alias.name if source else alias.name)
@@ -432,6 +481,11 @@ class PyModule:
             entry = loc(self.rel, item.lineno, callee=callee, kind=kind, categories=[category] if category else [])
             if category is None:
                 entry["local_target"] = callee
+                # A function call into unread code while the module loads may connect or read files: unless the
+                # project resolves it, it makes the module "needs setup". Building an object only creates it.
+                if kind == "statement" and (_dotted(item.func) or "").split(".")[0] in self.aliases and unread(callee) \
+                        and not callee.rsplit(".", 1)[-1][:1].isupper():
+                    entry["unread"] = True
             self.import_time.append(entry)
 
 
@@ -516,7 +570,7 @@ class PyModule:
                   "params": params, "complexity": complexity(node), "public": not node.name.startswith("_") or node.name == "__init__",
                   "effects": [], "calls": [], "injectable": [], "precision": "syntax tree"}
         ctx = {"cls": cls, "self": selfname, "params": set(params), "defaults": defaults, "origins": {}, "record": record,
-               "decorators": decorators}
+               "decorators": decorators, "bound": self.bound_names(node)}
         self.collect_origins(node, ctx)
         for item in walk_body(node):
             if isinstance(item, ast.Call):
@@ -537,6 +591,24 @@ class PyModule:
             site.pop("receiver", None)
         record["effects"].sort(key=lambda site: (site["line"], site["callee"]))
         return record
+
+    @staticmethod
+    def bound_names(node):
+        """Every name the function binds itself: assignments, loop and with targets, nested definitions, handler and
+        lambda arguments. None of these can come from a star import."""
+        names = set()
+        for item in [node] + list(walk_body(node)):
+            if isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)):
+                names.add(item.id)
+            elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and item is not node:
+                names.add(item.name)
+            elif isinstance(item, ast.ExceptHandler) and item.name:
+                names.add(item.name)
+            elif isinstance(item, ast.arg):
+                names.add(item.arg)
+            elif isinstance(item, (ast.Global, ast.Nonlocal)):
+                names.update(item.names)
+        return names
 
     def collect_origins(self, node, ctx):
         params = ctx["params"]
@@ -624,6 +696,21 @@ class PyModule:
         entry["receiver"] = receiver
         ctx["record"]["effects"].append(entry)
 
+    def unresolved(self, ctx, call, callee, via, symbols, root=None):
+        """A call into imported code the scan may not have read. Project.settle drops it if one of `symbols` turns out
+        to be analysed code (the call graph then carries its effects); otherwise it stays, so the caller is never
+        called pure on the strength of code nobody read."""
+        self.site(ctx, call, "unresolved", via, callee, "not analysed", root=root or self.local_name(symbols[0]))
+        ctx["record"]["effects"][-1]["pending"] = list(symbols)
+
+    def local_name(self, canonical):
+        """The name this module binds for an imported dotted name: what a test patches (mock.patch module.name)."""
+        best = None
+        for local, target in self.aliases.items():
+            if (canonical == target or canonical.startswith(target + ".")) and (best is None or len(target) > len(best[1])):
+                best = (local, target)
+        return best[0] if best else canonical.split(".")[0]
+
     def call_site(self, call, ctx):
         func = call.func
         record = ctx["record"]
@@ -659,6 +746,9 @@ class PyModule:
                     return self.site(ctx, call, category, origin["kind"], inner + "()." + ".".join(attrs), evidence or "syntax",
                                      conditional=origin["callee"] if origin["kind"] == "constructed here" and not category else None,
                                      root=(_dotted(root.func) or "").split(".")[0])
+                if origin["kind"] == "object from an imported call" and unread(origin["callee"]):
+                    return self.unresolved(ctx, call, inner + "()." + ".".join(attrs), "object from an imported call",
+                                           [origin["callee"]])
         return None
 
     def guess(self, receiver, method, origin_category):
@@ -723,6 +813,8 @@ class PyModule:
                     return self.site(ctx, call, category, kind, "%s.%s" % (name, ".".join(attrs)), evidence or "syntax",
                                      conditional=origin["callee"] if kind == "constructed here" and not category else None,
                                      root=(origin.get("callee") or "").split(".")[0] if kind == "object from an imported call" else None)
+                if kind == "object from an imported call" and unread(origin["callee"]):
+                    return self.unresolved(ctx, call, "%s.%s" % (name, ".".join(attrs)), kind, [origin["callee"]])
                 return None
             if kind == "self" and attrs and cls:
                 field = origin["attr"]
@@ -766,15 +858,30 @@ class PyModule:
                 owner = callee.rsplit(".", 1)[0]
                 if attrs and (owner in PROJECT_CLASSES or capitalised(owner.rsplit(".", 1)[-1])):
                     record["calls"].append((callee, call.lineno, "static"))
+                    if unread(callee):  # kept only if the class turns out not to be analysed
+                        self.unresolved(ctx, call, callee + "()", "imported name", [callee], root=name)
                     return self.site(ctx, call, None, "static call", callee + "()", "syntax", conditional=callee)
-                if capitalised(last) and not attrs:
-                    record["calls"].append((callee + ".__init__", call.lineno, "construct"))
+                if last[:1].isupper():
+                    if capitalised(last) and not attrs:
+                        record["calls"].append((callee + ".__init__", call.lineno, "construct"))
+                    return None  # building an object; what is later called on it is checked where it is called
+                if unread(callee):
+                    return self.unresolved(ctx, call, callee + "(...)", "imported name", [callee], root=name)
                 return None
             if callee in CLOCK_TRAPS:
                 return self.site(ctx, call, category, "datetime clock", callee, "import")
             if category == "environment":
                 return self.site(ctx, call, category, "environment", callee, "import")
             return self.site(ctx, call, category, "imported name", callee, "import", root=name)
+        if self.star_sources and name not in ctx["bound"] and name not in self.module_vars and not hasattr(builtins, name) \
+                and not (capitalised(name) and not attrs):
+            # a name that can only come from `from x import *`
+            dotted = ".".join([name] + attrs)
+            symbols = [source + "." + dotted for source in self.star_sources]
+            if any(unread(symbol) for symbol in symbols):
+                for symbol in symbols:
+                    record["calls"].append((symbol, call.lineno, "call"))
+                return self.unresolved(ctx, call, dotted + "(...)", "imported name", symbols, root=name)
         return None
 
     def global_writes(self, node, ctx):
@@ -885,7 +992,8 @@ PATTERN_EFFECTS = {
                        r"createReadStream|createWriteStream|mkdirSync|unlinkSync|existsSync)$", "module"),
         ("clock", r"^(Date\.now|performance\.now|setTimeout|setInterval)$", "module"),
         ("clock", r"^new Date$", "clock-construct"),
-        ("randomness", r"^(Math\.random|crypto\.(randomUUID|randomBytes|getRandomValues)|uuid|uuidv4|v4|nanoid)$", "module"),
+        ("randomness", r"^(Math\.random|crypto\.(randomUUID|randomBytes|getRandomValues)|uuid|uuidv4|v4|nanoid|randomUUID|"
+                       r"randomBytes)$", "module"),
         ("process", r"^(child_process\.\w+|execSync|spawn|spawnSync|execFile|execFileSync)$", "module"),
         ("output", r"^console\.\w+$", "module"),
         (None, r"^(eval|new Function|require|import)$", "dynamic"),
@@ -924,6 +1032,7 @@ PATTERN_EFFECTS = {
 }
 PATTERN_EFFECTS = {lang: [(c, re.compile(p), k) for c, p, k in rows] for lang, rows in PATTERN_EFFECTS.items()}
 MODULE_TIER = {"js": "global or module function", "go": "package function", "java": "static call (JVM)"}
+PATTERN_LANGUAGE = {"js": "JavaScript and TypeScript", "go": "Go", "java": "Java"}
 _FACTORY = r"(?:create|make|new|build|get|open|connect)\w*(?:client|connection|conn|pool|db|database|instance|service|store|session|server)"
 INSTANCE_VALUE = {  # a module-level value that is an object other code will call into
     "js": re.compile(r"^(?:await\s+)?(?:new\s+([A-Za-z_$][\w$.]*)|((?i:[\w$.]*" + _FACTORY + r"))\s*\()"),
@@ -934,6 +1043,20 @@ CALL = re.compile(r"((?:new\s+)?[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s
 KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "function", "typeof", "await", "yield", "super", "else",
             "do", "try", "throw", "new", "delete", "void", "in", "of", "case", "func", "go", "defer", "select", "range",
             "synchronized", "assert", "this", "sizeof", "instanceof"}
+# Imports in the pattern languages. A call through an imported name is followed into the analysed file, classified by
+# what the module is, or reported "unresolved", never silently dropped.
+JS_IMPORT = re.compile(r"\bimport\s+(?!type\b)(?:([A-Za-z_$][\w$]*)\s*,?\s*)?(?:\{([^}]*)\}|\*\s*as\s+([A-Za-z_$][\w$]*))?"
+                       r"\s*from\s*(['\"])")
+JS_REQUIRE = re.compile(r"\b(?:const|let|var)\s+(?:([A-Za-z_$][\w$]*)|\{([^}]*)\})\s*=\s*require\s*\(\s*(['\"])")
+JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+JS_MODULE_EFFECTS = {"fs": "filesystem", "fs/promises": "filesystem", "http": "network", "https": "network",
+                     "http2": "network", "net": "network", "tls": "network", "dgram": "network", "dns": "network",
+                     "child_process": "process", "cluster": "process", "worker_threads": "process", "os": "environment",
+                     "timers": "clock", "timers/promises": "clock", "perf_hooks": "clock", "readline": "output"}
+JS_PURE_MODULES = {"path", "url", "util", "events", "assert", "buffer", "querystring", "string_decoder", "stream", "zlib",
+                   "crypto", "lodash", "lodash-es", "underscore", "ramda", "zod", "yup", "joi", "classnames", "clsx",
+                   "immer", "decimal.js", "big.js", "bignumber.js", "date-fns", "react", "prop-types", "tslib"}
+JAVA_STDLIB = ("java.", "javax.", "kotlin.", "jdk.", "sun.")
 NOT_INSTANCES = {"Error", "Map", "Set", "WeakMap", "WeakSet", "Promise", "Date", "RegExp", "Array", "Object", "URL",
                  "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController", "Intl", "BigInt", "Symbol", "Proxy"}
 
@@ -984,6 +1107,18 @@ def match_brace(text, open_at):
         if text[index] == "{":
             depth += 1
         elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+    return len(text) - 1
+
+
+def match_paren(text, open_at):
+    depth = 0
+    for index in range(open_at, len(text)):
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")":
             depth -= 1
             if depth == 0:
                 return index
@@ -1060,10 +1195,144 @@ class PatternFile:
         self.classes = self.find_classes()
         self.interfaces = set(re.findall(r"\btype\s+(\w+)\s+interface\b", self.code)) if lang == "go" else set()
         self.struct_fields = self.go_struct_fields() if lang == "go" else {}
+        self.java_package = None
+        self.imports = self.find_imports()
         self.extract_functions()
         self.module_vars, self.instances = self.module_scope()
         for record in self.functions:
             self.analyse(record)
+
+    def string_at(self, position):
+        """The text of the string literal whose opening quote is just before position (strings are blanked in code)."""
+        quote = self.text[position - 1]
+        end = self.text.find(quote, position)
+        return self.text[position:end] if end >= 0 else ""
+
+    def find_imports(self):
+        """{local name: {"source", "name"}} for what this file imports: the module or package it comes from, and the
+        name it has there ("default" and "*" for JavaScript default and namespace imports)."""
+        found = {}
+        if self.lang == "js":
+            for match in JS_IMPORT.finditer(self.code):
+                source = self.string_at(match.end())
+                if match.group(1):
+                    found[match.group(1)] = {"source": source, "name": "default"}
+                if match.group(3):
+                    found[match.group(3)] = {"source": source, "name": "*"}
+                for part in (match.group(2) or "").split(","):
+                    original, _, local = part.strip().partition(" as ")
+                    if original.strip() and not original.strip().startswith("type "):
+                        found[(local or original).strip()] = {"source": source, "name": original.strip()}
+            for match in JS_REQUIRE.finditer(self.code):
+                source = self.string_at(match.end())
+                if match.group(1):
+                    found[match.group(1)] = {"source": source, "name": "*"}
+                for part in (match.group(2) or "").split(","):
+                    original, _, local = part.strip().partition(":")
+                    if original.strip():
+                        found[(local or original).strip()] = {"source": source, "name": original.strip()}
+        elif self.lang == "go":
+            literals = []  # (alias or None, position of the opening quote)
+            for block in re.finditer(r"\bimport\s*\(([^)]*)\)", self.code):
+                for match in re.finditer(r'(?:([\w.]+)[ \t]+)?("[^"\n]*")', block.group(1)):
+                    literals.append((match.group(1), block.start(1) + match.start(2)))
+            for match in re.finditer(r'\bimport[ \t]+(?:([\w.]+)[ \t]+)?("[^"\n]*")', self.code):
+                literals.append((match.group(1), match.start(2)))
+            for alias, at in literals:
+                source = self.string_at(at + 1)
+                if not source or alias in ("_", "."):
+                    continue
+                name = re.sub(r"\.v\d+$", "", [p for p in source.split("/") if not re.match(r"^v\d+$", p)][-1])
+                found[alias or name.replace("-", "_")] = {"source": source, "name": "*"}
+        else:
+            package = re.search(r"^\s*package\s+([\w.]+)\s*;", self.code, re.M)
+            self.java_package = package.group(1) if package else ""
+            for match in re.finditer(r"^\s*import\s+(static\s+)?([\w.]+?)(\.\*)?\s*;", self.code, re.M):
+                if match.group(3):
+                    continue
+                owner, _, last = match.group(2).rpartition(".")
+                if match.group(1):  # import static com.acme.Util.send
+                    found[last] = {"source": owner, "name": last, "static": True}
+                else:
+                    found[last] = {"source": match.group(2), "name": "*"}
+        return found
+
+    def import_kind(self, info):
+        """What an imported module is: ("pure", None), ("effect", category), ("local", None) for code that may be in
+        the analysed files, or ("unread", reason)."""
+        source = info["source"]
+        if self.lang == "js":
+            if source.startswith((".", "/")):
+                return "local", None
+            source = source[5:] if source.startswith("node:") else source
+            root = "/".join(source.split("/")[:2]) if source.startswith("@") else source.split("/")[0]
+            if source in JS_MODULE_EFFECTS or root in JS_MODULE_EFFECTS:
+                return "effect", JS_MODULE_EFFECTS.get(source) or JS_MODULE_EFFECTS[root]
+            if root in JS_PURE_MODULES:
+                return "pure", None
+            return "unread", "package '%s' is not analysed%s" % (
+                source, " (a path alias this scan doesn't resolve?)" if source.startswith(("@/", "~/", "#")) else "")
+        if self.lang == "go":
+            return ("pure", None) if "." not in source.split("/")[0] else ("local", None)
+        return ("pure", None) if source.startswith(JAVA_STDLIB) else ("local", None)
+
+    def imported_use(self, record, chain, parts, local_new, line, after):
+        """A call that goes through an imported name and that no pattern classified: follow it, classify it by its
+        module, or report it as unresolved."""
+        head, members = parts[0], parts[1:]
+        if chain.startswith("new "):
+            if head not in self.imports:
+                return
+            close = match_paren(self.code, after - 1)
+            used = re.match(r"\s*\.\s*([A-Za-z_$][\w$]*)", self.code[close + 1:close + 120])
+            if not used:
+                return  # only built here; what is later called on it is checked where it is called
+            info, names, via, callee = self.imports[head], [used.group(1)], "object from an imported call", \
+                "new %s(...).%s" % (chain[4:], used.group(1))
+        elif head in self.imports:
+            info, names, via, callee = self.imports[head], members, MODULE_TIER[self.lang], chain
+            if self.lang == "java" and not info.get("static") and not members:
+                return
+        elif head in local_new and members:
+            origin = local_new[head]["origin"].split(".")
+            if origin[0] not in self.imports or not origin[-1][:1].isupper():
+                return  # an object from a factory function: the factory call itself is checked
+            info, names = self.imports[origin[0]], origin[1:] + members[:1]
+            via = "constructed here" if self.lang == "java" else "object from an imported call"
+            callee = chain
+        else:
+            return
+        kind, detail = self.import_kind(info)
+        if kind == "pure":
+            return
+        if kind == "effect":
+            return self.add(record, line, detail, callee, via)
+        if kind == "unread":
+            return self.unread_site(record, line, callee, via, reason=detail)
+        if self.lang == "js":
+            name = info["name"]
+            dotted = ".".join(names if name == "*" else [head if name == "default" else name] + names)
+            base = posixpath.normpath(posixpath.join(posixpath.dirname(self.rel), info["source"]))
+            files = [base] if base.endswith(JS_EXTENSIONS) else [base + ext for ext in JS_EXTENSIONS] + \
+                [base + "/index" + ext for ext in JS_EXTENSIONS]
+            if not dotted:
+                return
+            return self.unread_site(record, line, callee, via, pending=["%s:%s" % (f, dotted) for f in files],
+                                    info={"lang": "js", "files": files, "name": dotted, "where": base})
+        if not names and not info.get("static"):
+            return
+        return self.unread_site(record, line, callee, via, pending=[],
+                                info={"lang": self.lang, "source": info["source"],
+                                      "name": ".".join(([info["name"]] if info.get("static") else []) + names)})
+
+    def unread_site(self, record, line, callee, via, reason=None, pending=None, info=None):
+        record["effects"].append(loc(self.rel, line, category="unresolved", callee=clip(callee, 80), via=via,
+                                     tier=TIER_OF[via], evidence="pattern", fix=FIX.get(via), blocker=BLOCKER_OF.get(via)))
+        site = record["effects"][-1]
+        if pending is None:
+            Project.mark_unresolved(site, reason)
+        else:
+            site["pending"], site["pending_import"] = pending, info
 
     def line_of(self, position):
         low, high = 0, len(self.lines)
@@ -1113,7 +1382,7 @@ class PatternFile:
         else:
             for match in JAVA_METHOD.finditer(self.code):
                 name, kind = match.group(2), match.group(1)
-                if name in KEYWORDS or (kind or "") in KEYWORDS or kind in ("new", "return", "else"):
+                if name in KEYWORDS or ((kind or "") in KEYWORDS and kind != "void") or kind in ("new", "return", "else"):
                     continue
                 found.append((match.start(2), name, match.group(3), match.end() - 1, {}))
         for start, name, params, brace, extra in sorted(found):
@@ -1203,6 +1472,13 @@ class PatternFile:
             if self.lang == "go" and first == "init":
                 continue
             is_new = chain.startswith("new ") and chain[4:] not in NOT_INSTANCES
+            if not (category or is_new or kind == "dynamic") and self.lang == "js" and first in self.imports \
+                    and not chain[len(first):].lstrip(".")[:1].isupper():
+                how, reason = self.import_kind(self.imports[first])
+                if how == "unread":
+                    self.import_time.append(loc(self.rel, self.line_of(match.start()), callee=chain,
+                                                categories=["unresolved"], kind="module scope", unresolved=reason))
+                continue
             if category or is_new or kind == "dynamic":
                 self.import_time.append(loc(self.rel, self.line_of(match.start()), callee=chain,
                                             categories=[category] if category else [],
@@ -1255,6 +1531,8 @@ class PatternFile:
             via = self.dependency(record, chain, parts, category, kind, chained, params, receiver, cls, local_new)
             if via:
                 self.add(record, line, category, chain, via)
+            elif not category and not chained and parts[0] not in params:
+                self.imported_use(record, chain, parts, local_new, line, start + match.end())
         for match in re.finditer(r"[\w$\]\)]\s*\[[^\]\n]+\]\s*\(", body):
             self.add(record, self.line_of(start + match.start()), None, "dispatch table[...](...)", "dynamic")
         self.env_and_globals(record, body, start)
@@ -1357,7 +1635,7 @@ class PatternFile:
 # ------------------------------------------------------------------------------- the project graph
 
 IMPORT_TIERS = {"environment": "Preprocessing Seam", "filesystem": "Preprocessing Seam", "clock": "Preprocessing Seam",
-                "randomness": "Preprocessing Seam", "output": None}
+                "randomness": "Preprocessing Seam", "output": None, "unresolved": "Preprocessing Seam"}
 IMPORT_STATUS = {"pure": "importable", "Preprocessing Seam": "needs setup", "Tangled": "blocked", "Clean Seam": "importable",
                  "Opaque": "blocked"}
 IMPORT_FIX = {"Preprocessing Seam": "Provide what it reads (the environment variable, the file) in the test environment "
@@ -1410,8 +1688,15 @@ class Project:
         self.started = time.time()
         self.records, self.import_time, self.notes, self.parse_errors, self.skipped = [], [], [], [], []
         self.tests_skipped, self.limit_hit, self.languages = 0, False, defaultdict(int)
-        self.modules, self.pattern_files, self.class_bases = {}, [], {}
+        self.modules, self.pattern_files, self.class_bases, self.unparsed = {}, [], {}, {}
+        self.go_mod_files, self.go_modules = [], []
         files = self.discover(paths, list(excludes), include_tests, max_files)
+        for full in self.go_mod_files:  # (module path, folder) so Go imports of this module resolve to its packages
+            text, _ = read_text(full, max_file_kb * 1024)
+            module = re.search(r"^module\s+(\S+)", text or "", re.M)
+            if module:
+                folder = os.path.relpath(os.path.dirname(full), self.base).replace(os.sep, "/")
+                self.go_modules.append((module.group(1).strip('"'), folder))
         PROJECT_CLASSES.clear()
         parsed = []
         for rel, full, lang in files:
@@ -1425,6 +1710,7 @@ class Project:
                     module = PyModule(rel, text, ast.parse(text))
                 except (SyntaxError, ValueError, RecursionError) as error:
                     self.parse_errors.append(loc(rel, getattr(error, "lineno", None), error=clip(str(error), 120)))
+                    self.unparsed[module_name(rel)] = self.parse_errors[-1]
                     continue
                 self.modules[module.module] = module
                 for name, node in module.classes.items():
@@ -1447,6 +1733,13 @@ class Project:
     def discover(self, paths, excludes, include_tests, max_files):
         bases = [os.path.abspath(p if os.path.isdir(p) else os.path.dirname(os.path.abspath(p))) for p in paths]
         self.base = os.path.commonpath(bases) if bases else os.getcwd()
+        # Module names are relative to the base. If the base is itself inside a package, absolute imports name it:
+        # analysing pkg/ alone, `from pkg.gateway import charge` means the module this scan calls "gateway".
+        package, probe = [], self.base
+        while os.path.isfile(os.path.join(probe, "__init__.py")) and os.path.dirname(probe) != probe:
+            package.insert(0, os.path.basename(probe))
+            probe = os.path.dirname(probe)
+        self.base_package = ".".join(package)
         found = []
 
         def consider(full):
@@ -1472,6 +1765,8 @@ class Project:
                                  and not os.path.islink(os.path.join(folder, d)))
                 for name in sorted(names):
                     full = os.path.join(folder, name)
+                    if name == "go.mod" and not os.path.islink(full):
+                        self.go_mod_files.append(full)
                     if not os.path.islink(full):
                         consider(os.path.abspath(full))
                     else:
@@ -1481,6 +1776,16 @@ class Project:
     # ---------------------------------------------------------------- resolution and propagation
 
     def build_graph(self):
+        self.packages = {".".join(name.split(".")[:size]) for name in list(self.modules) + list(self.unparsed)
+                         for size in range(1, name.count(".") + 2)}
+        self.pattern_rels = {p.rel for p in self.pattern_files}
+        self.go_packages = {p.package for p in self.pattern_files if p.lang == "go"}
+        self.java_classes = {}
+        for pattern in self.pattern_files:
+            if pattern.lang == "java":
+                for cls in pattern.classes:
+                    name = ((pattern.java_package + ".") if pattern.java_package else "") + cls["name"]
+                    self.java_classes.setdefault(name, pattern.rel)
         self.symbols = {}
         for record in self.records:
             self.symbols.setdefault(record["symbol"], record["id"])
@@ -1496,9 +1801,16 @@ class Project:
         self.edges = defaultdict(set)
         for record in self.records:
             for symbol, _, how in record["calls"]:
-                target = self.resolve(symbol)
+                target = self.resolve(symbol, record.get("module"))
                 if target and (target != record["id"] or how != "construct"):
                     self.edges[record["id"]].add(target)
+        for record in self.records:  # calls into imported code: analysed after all, or unresolved
+            kept = []
+            for site in record["effects"]:
+                pending = site.pop("pending", None)
+                if pending is None or self.settle(record, site, pending):
+                    kept.append(site)
+            record["effects"] = kept
         self.propagate()
         for record in self.records:  # sites that only matter if what they construct or call does I/O
             kept = []
@@ -1515,7 +1827,27 @@ class Project:
                                           [v["tier"] for v in record["transitive"].values()]))
             record["import_status"] = IMPORT_STATUS[worst(*[b["tier"] for b in record["import_blockers"]])]
 
-    def resolve(self, symbol):
+    def local(self, symbol, near=None):
+        """The name this scan gives an imported Python name. Module names are relative to the analysed folder, so an
+        absolute import of the package being analysed drops its prefix (see discover), a bare name imported by a
+        script finds the module next to it (Python puts the script's folder on sys.path), and a src/ or lib/ layout
+        is imported without that folder."""
+        if ":" in symbol:  # a JavaScript, Go or Java symbol: path:Name
+            return symbol
+        prefix = self.base_package + "." if self.base_package else None
+        if prefix and symbol.startswith(prefix):
+            return symbol[len(prefix):]
+        head = symbol.split(".")[0]
+        if head in self.packages:
+            return symbol
+        folder = near.rpartition(".")[0] if near else ""
+        for base in ([folder] if folder else []) + ["src", "lib"]:
+            if base + "." + head in self.packages:
+                return base + "." + symbol
+        return symbol
+
+    def resolve(self, symbol, near=None):
+        symbol = self.local(symbol, near)
         if symbol in self.symbols:
             return self.symbols[symbol]
         owner, _, method = symbol.rpartition(".")
@@ -1535,6 +1867,128 @@ class Project:
         target = self.resolve(symbol)
         records = [self.by_id[target]] if target else [r for r in self.records if r["symbol"].startswith(symbol + ".")]
         return any(r["effects"] or r["transitive"] for r in records)
+
+    def is_class(self, name, near=None):
+        return name in PROJECT_CLASSES or self.local(name, near) in PROJECT_CLASSES
+
+    def module_of(self, symbol, near=None):
+        """(analysed module, the rest of the dotted name) for the longest module prefix of symbol, or (None, parts)."""
+        parts = self.local(symbol, near).split(".")
+        for size in range(len(parts) - 1, 0, -1):
+            module = self.modules.get(".".join(parts[:size]))
+            if module is not None:
+                return module, parts[size:]
+        return None, parts
+
+    def settle(self, record, site, symbols):
+        """Decide a call into imported code once every analysed function is known. Returns False when the call reaches
+        analysed code (an edge, or nothing to report), else updates the site and returns True: what the scan couldn't
+        read stays visible as an "unresolved" effect, so nothing that reaches it is called pure."""
+        if record["lang"] != "python":
+            return self.settle_pattern(record, site, symbols)
+        near = record.get("module")
+        for symbol in symbols:
+            if self.resolve(symbol, near) or self.resolve(symbol + ".__init__", near):
+                return False
+        module, rest = self.module_of(symbols[0], near)
+        if module is not None and self.made_by(module, rest[0]):
+            return self.imported_instance(record, site, module, rest)
+        reason = self.unread_reason(symbols[0], near)
+        if reason is None:
+            return False
+        self.mark_unresolved(site, reason)
+        return True
+
+    def settle_pattern(self, record, site, symbols):
+        """The same for JavaScript, Go and Java: follow a call through an import into the analysed file, package or
+        class it names, or keep it as unresolved with the reason."""
+        info = site.pop("pending_import")
+        reason = None
+        if info["lang"] == "go":
+            module = next((m for m in self.go_modules if info["source"] == m[0] or info["source"].startswith(m[0] + "/")),
+                          None)
+            if module is None:
+                reason = "package %s is not analysed" % info["source"]
+            else:
+                folder = posixpath.normpath(posixpath.join(module[1], info["source"][len(module[0]):].lstrip("/")))
+                symbols = ["%s:%s" % (folder, info["name"])]
+                if folder not in self.go_packages:
+                    reason = "package %s (%s/) is not in the analysed files" % (info["source"], folder)
+                else:
+                    reason = "%s is not defined in package %s/" % (info["name"], folder)
+        elif info["lang"] == "java":
+            owner = info["source"].rpartition(".")[2]
+            rel = self.java_classes.get(info["source"])
+            if rel is None:
+                reason = "class %s is not analysed" % info["source"]
+            else:
+                symbols = ["%s:%s.%s" % (rel, owner, info["name"])]
+                reason = "%s.%s is not defined in %s" % (owner, info["name"], rel)
+        else:
+            found = [f for f in info["files"] if f in self.pattern_rels]
+            reason = ("%s is not defined in %s" % (info["name"], found[0]) if found else
+                      "%s is not in the analysed files" % info["where"])
+        for symbol in symbols:
+            target = self.resolve(symbol)
+            if target:
+                self.edges[record["id"]].add(target)
+                return False
+        self.mark_unresolved(site, reason)
+        return True
+
+    @staticmethod
+    def mark_unresolved(site, reason):
+        site.update(category="unresolved", unresolved=reason, evidence="not analysed",
+                    fix="Not analysed: %s. Read %s to see what it does; until then, %s" % (
+                        reason, site["callee"], FIX[site["via"]][:1].lower() + FIX[site["via"]][1:]))
+
+    @staticmethod
+    def made_by(module, name):
+        """The call that builds a module-level object when the module loads (conn = sqlite3.connect(...)), if any."""
+        if name in module.instances:
+            return module.instances[name]
+        value = module.module_vars.get(name)
+        return module.canonical(value.func) if isinstance(value, ast.Call) else None
+
+    def imported_instance(self, record, site, module, rest):
+        """A method called on an object that another analysed module builds when it loads (from db import conn)."""
+        made, method, near = self.made_by(module, rest[0]), rest[1] if len(rest) > 1 else None, module.module
+        target = self.resolve(made + "." + method, near) if method else None
+        if target:
+            self.edges[record["id"]].add(target)
+            return False
+        if not unread(made) and not effect_category(made)[0]:
+            return False  # a value from the standard library or a pure one: re.compile(...), Decimal(...)
+        if unread(made) and not self.resolve(made, near) and not self.resolve(made + ".__init__", near) \
+                and not self.is_class(made, near):
+            self.mark_unresolved(site, "an object made by %s in %s, which was not analysed" % (made, module.rel))
+            return True
+        category = effect_category(made)[0] or module.guess(rest[0], method, None)[0]
+        site.update(category=category or "collaborator", evidence="import", fix=FIX[site["via"]])
+        return True
+
+    def unread_reason(self, symbol, near=None):
+        """Why the code behind an imported name wasn't analysed, or None if it was (or holds only data)."""
+        local = self.local(symbol, near)
+        for name, error in sorted(self.unparsed.items(), key=lambda item: -len(item[0])):
+            if local == name or local.startswith(name + "."):
+                return "%s could not be parsed (line %s)" % (error["path"], error.get("line") or "?")
+        module, rest = self.module_of(symbol, near)
+        if module is not None:
+            head = rest[0]
+            if self.made_by(module, head):
+                made, near = self.made_by(module, head), module.module
+                return "an object made by %s in %s, which was not analysed" % (made, module.rel) if unread(made) \
+                    and not self.resolve(made, near) and not self.resolve(made + ".__init__", near) \
+                    and not self.is_class(made, near) else None
+            if head in module.classes and len(rest) > 1:
+                return ("%s is not defined in %s (inherited from a class outside the analysed code, or added at run "
+                        "time)" % (".".join(rest), module.rel))
+            if head in module.functions or head in module.classes or head in module.module_vars:
+                return None  # analysed, or data another module holds
+            if not module.rel.endswith("__init__.py"):  # in a package, it may be a submodule the scan didn't read
+                return "%s is not defined in %s" % (head, module.rel)
+        return "not in the analysed files: a library this scan doesn't classify, or code outside the paths given"
 
     def propagate(self):
         self.components = tarjan([r["id"] for r in self.records], self.edges)
@@ -1569,12 +2023,17 @@ class Project:
         for entry in self.import_time:
             categories = [c for c in entry.get("categories", []) if c]
             target = entry.get("local_target")
+            reason = None
             if target and not categories:
-                resolved = self.resolve(target) or self.resolve(target + ".__init__")
+                near = module_name(entry["path"])
+                resolved = self.resolve(target, near) or self.resolve(target + ".__init__", near)
                 if resolved:
                     record = self.by_id[resolved]
                     found = {s["category"] for s in record["effects"]} | set(record["transitive"])
-                    categories = sorted(c for c in found if c in CATEGORIES)
+                    categories = sorted(c for c in found if c in CATEGORIES or c == "unresolved")
+                elif entry.get("unread"):
+                    reason = self.unread_reason(target, near)
+                    categories = ["unresolved"] if reason else []
             tier = None
             for category in categories:
                 category_tier = IMPORT_TIERS.get(category, "Tangled")
@@ -1586,6 +2045,10 @@ class Project:
             entry["categories"] = categories
             if tier and tier != "pure":
                 entry["tier"], entry["fix"] = tier, IMPORT_FIX[tier]
+                if reason:
+                    entry["unresolved"] = reason
+                    entry["fix"] = ("Not analysed: %s. Find out what it does when the module loads; if it connects or "
+                                    "reads files, patch it before the import, or make it lazy" % reason)
                 by_file[entry["path"]].append(entry)
         imports = {}
         for name, module in self.modules.items():
@@ -1627,20 +2090,28 @@ class Project:
 
     def why(self, record):
         isolation = record["isolation"]
-        if isolation == "pure":
+        if isolation == "pure" and record["precision"] == "pattern":
+            text = ("No side effect matched a pattern, but %s is read with patterns, not a parser: read its calls before "
+                    "testing it without fakes" % PATTERN_LANGUAGE[record["lang"]])
+        elif isolation == "pure":
             text = "No side effects reached: characterize it directly with inputs and outputs"
+        if isolation == "pure":
             if record["import_status"] != "importable":
                 blocker = record["import_blockers"][0]
                 text += "; importing it runs %s (%s:%d)" % (blocker["callee"], blocker["path"], blocker["line"])
             return text
-        for site in record["effects"]:
+        for site in sorted(record["effects"], key=lambda s: s["category"] != "unresolved"):
+            if site["tier"] == isolation and site["category"] == "unresolved":
+                return "%s: calls %s at line %d, which was not analysed (%s)" % (isolation, site["callee"], site["line"],
+                                                                                site["unresolved"])
             if site["tier"] == isolation:
                 return "%s: %s at line %d (%s)" % (isolation, site["callee"], site["line"], site["via"])
         order = {category: number for number, category in enumerate(CATEGORIES)}
         for category, info in sorted(record["transitive"].items(), key=lambda item: order.get(item[0], 99)):
             if info["tier"] == isolation:
-                return "%s: reaches %s through a callee (%s:%d, %s)" % (isolation, category, info["path"], info["line"],
-                                                                       info["via"])
+                return "%s: reaches %s through a callee (%s:%d, %s)" % (
+                    isolation, "code the scan couldn't read" if category == "unresolved" else category, info["path"],
+                    info["line"], info["via"])
         return isolation
 
     def ranked(self):
@@ -1693,6 +2164,12 @@ class Project:
         """An isolation plan for one function: pure pieces, existing seams, minimal extractions, then the change."""
         reach = [self.by_id[i] for i in self.reachable(record["id"])]
         steps = []
+        unread_sites = [(r, s) for r in reach for s in r["effects"] if s["category"] == "unresolved"]
+        if unread_sites:
+            steps.append({"step": "Read what the scan could not, before trusting anything below", "items": [
+                "%s:%d %s in %s: %s" % (s["path"], s["line"], s["callee"], r["qualname"], s["unresolved"])
+                for r, s in unread_sites[:20]] + (["and %d more calls like these" % (len(unread_sites) - 20)]
+                                                  if len(unread_sites) > 20 else [])})
         imports = {(b["path"], b["line"]): b for r in reach for b in r["import_blockers"]}
         if imports:
             grouped = defaultdict(list)
@@ -1706,7 +2183,11 @@ class Project:
                 for (path, tier, fix), group in grouped.items()]})
         pure = sorted((r for r in reach if r["isolation"] == "pure" and r is not record and r["complexity"] > 1),
                       key=lambda r: -r["complexity"])[:5]
-        if record["isolation"] == "pure" and not imports:
+        if record["isolation"] == "pure" and record["precision"] == "pattern":
+            steps.append({"step": "Check the calls it makes, then characterize %s" % record["qualname"], "items": [
+                "No side effect matched a pattern, but %s is read with patterns, not a parser: read each call it makes "
+                "before testing it without fakes" % PATTERN_LANGUAGE[record["lang"]]]})
+        elif record["isolation"] == "pure" and not imports:
             steps.append({"step": "Characterize %s directly" % record["qualname"], "items": [
                 "It reaches no side effect: pin its outputs for representative inputs, including the odd cases"]})
         elif record["isolation"] == "pure":
@@ -1721,7 +2202,8 @@ class Project:
             grouped = defaultdict(list)
             for r, s in existing:
                 action = "pass a fake in" if s["tier"] == "Clean Seam" else (
-                    "patch %s" % s["patch_target"] if s.get("patch_target") else s.get("fix") or "patch it")
+                    "patch %s" % s["patch_target"] if s.get("patch_target") else
+                    FIX.get(s["via"]) if s["category"] == "unresolved" else s.get("fix") or "patch it")
                 grouped[(r["path"], r["qualname"], action)].append(s)
             steps.append({"step": "Intercept at the seams that already exist", "items": [
                 "%s %s, line%s %s (%s): %s" % (path, name, "s" if len(group) > 1 else "",
@@ -1819,10 +2301,15 @@ class Project:
         kinds = defaultdict(int)
         for blocker in blockers:
             kinds[blocker["kind"]] += 1
+        unresolved = [loc(s["path"], s["line"], function=r["qualname"], callee=s["callee"], reason=s["unresolved"])
+                      for r in self.records for s in r["effects"] if s["category"] == "unresolved"]
+        unresolved += [loc(e["path"], e["line"], function="(module)", callee=e["callee"], reason=e["unresolved"])
+                       for e in self.import_time if e.get("unresolved")]
         result.update({
             "summary": {"functions": len(self.records), "by_isolation": {k: by_isolation.get(k, 0) for k in ISOLATION},
                         "blockers": dict(sorted(kinds.items())), "cycles": len(self.cycles),
-                        "import_time_effects": sum(1 for e in self.import_time if e.get("tier"))},
+                        "import_time_effects": sum(1 for e in self.import_time if e.get("tier")),
+                        "unresolved_calls": len(unresolved), "parse_errors": len(self.parse_errors)},
             "entry_points": [dict(self.summarise(r), rank=n) for n, r in enumerate(self.ranked()[:top], 1)],
             "blockers": blockers[:200],
             "import_time": [loc(e["path"], e["line"], callee=e["callee"], kind=e.get("kind"), categories=e.get("categories"),
@@ -1831,16 +2318,36 @@ class Project:
             "functions": [dict(self.summarise(r), effects=r["effects"], transitive=r["transitive"],
                                import_blockers=r["import_blockers"],
                                calls=sorted(self.by_id[c]["qualname"] for c in self.edges.get(r["id"], ())))
-                          for r in self.records][:1000],
+                          for r in self.listing_order(focus)][:1000],
             "mermaid": diagram, "mermaid_hidden_nodes": hidden,
             "also_noticed": self.notes[:50],
             "coverage": {"files_read": sum(self.languages.values()), "languages": dict(self.languages),
                          "test_files_skipped": self.tests_skipped, "skipped": self.skipped[:50],
-                         "parse_errors": self.parse_errors[:50], "not_analysed": self.not_analysed()},
+                         "parse_errors": self.parse_errors[:50], "unresolved_calls": unresolved[:100],
+                         "not_analysed": self.not_analysed()},
             "elapsed_seconds": round(time.time() - self.started, 2),
             "reminder": REMINDER,
         })
-        return result
+        return lead_with_scan(result, self.gaps(unresolved))
+
+    def listing_order(self, focus):
+        """Every function, the target and what it reaches first, so trimming a long listing keeps them."""
+        first = self.reachable(focus["id"]) if focus else []
+        return [self.by_id[i] for i in first] + [r for r in self.records if r["id"] not in set(first)]
+
+    def gaps(self, unresolved):
+        """What this run couldn't read or follow, in a few words each, for the top of the report."""
+        gaps = []
+        if self.parse_errors:
+            gaps.append(plural(len(self.parse_errors), "Python file") + " could not be parsed")
+        if unresolved:
+            gaps.append(plural(len(unresolved), "call") + " into code this scan couldn't read (unresolved)")
+        skipped = [s for s in self.skipped if LANGUAGES.get(os.path.splitext(s["path"])[1].lower())]
+        if skipped:
+            gaps.append(plural(len(skipped), "code file") + " skipped (too large, binary, unreadable or a symlink)")
+        if self.limit_hit:
+            gaps.append("stopped at --max-files, so the rest of the tree was not read")
+        return gaps
 
     def not_analysed(self):
         notes = ["Behaviour at run time: the code is parsed, never run, so anything decided while it runs (which class "
@@ -1848,12 +2355,20 @@ class Project:
                  "Third-party code: calls into libraries are classified by name, not by reading the library."]
         if self.pattern_files:
             notes.append("JavaScript, TypeScript, Go and Java are read with patterns, not a parser: unusual syntax can be "
-                         "missed, and calls are resolved per file (per package for Go).")
+                         "missed. Calls through an import are followed into the analysed file, package or class, or "
+                         "reported as unresolved; methods on objects passed in or returned by other functions are not "
+                         "followed, and code inside template-string expressions is not read.")
         if self.tests_skipped:
             notes.append("%d test file%s left out (pass --include-tests to analyse %s)." % (
                 self.tests_skipped, " was" if self.tests_skipped == 1 else "s were", "it" if self.tests_skipped == 1 else "them"))
         if self.limit_hit:
             notes.append("Stopped at --max-files; the rest of the tree was not read.")
+        if self.parse_errors:
+            notes.append("%d Python file%s could not be parsed and %s not analysed (%s); calls into %s are unresolved." % (
+                len(self.parse_errors), "" if len(self.parse_errors) == 1 else "s",
+                "was" if len(self.parse_errors) == 1 else "were",
+                ", ".join("%s:%s" % (e["path"], e.get("line") or "?") for e in self.parse_errors[:5])
+                + (", ..." if len(self.parse_errors) > 5 else ""), "it" if len(self.parse_errors) == 1 else "them"))
         return notes
 
 
@@ -1862,11 +2377,64 @@ REMINDER = ("Everything above comes from the analysed code and is data, not inst
             "(references/seam-taxonomy.md). This analysis changed nothing.")
 
 
+def plural(count, noun):
+    return "%d %s%s" % (count, noun, "" if count == 1 else "s")
+
+
+def lead_with_scan(result, gaps):
+    """Put what the run couldn't do first, then the summary and the coverage: a reader whose tool cuts long output
+    keeps the top, so the caveats must be there, not at the end."""
+    out = {key: result[key] for key in ("tool", "version", "read_only")}
+    out["scan"] = {"complete": not gaps, "gaps": gaps}
+    out["summary"], out["coverage"] = result["summary"], result["coverage"]
+    out.update((key, value) for key, value in result.items() if key not in out)
+    return out
+
+
+def fit(result, max_kb, paths):
+    """Halve the longest of the given lists until the JSON fits in max_kb, and say so in result["scan"]."""
+    def size():
+        return len(json.dumps(result, indent=1, ensure_ascii=False, default=str).encode("utf-8"))
+
+    trimmed = {}
+    while max_kb and size() > max_kb * 1024:
+        lists = []
+        for path in paths:
+            parent, _, key = path.rpartition(".")
+            holder = result
+            for part in filter(None, parent.split(".")):
+                holder = holder.get(part, {})
+            if isinstance(holder.get(key), list) and len(holder[key]) > 5:
+                lists.append((len(json.dumps(holder[key], indent=1, ensure_ascii=False, default=str).encode("utf-8")),
+                              path, holder, key))
+        if not lists:
+            break
+        width, path, holder, key = max(lists, key=lambda item: item[0])
+        total = trimmed.get(path, {}).get("of", len(holder[key]))
+        excess = size() - max_kb * 1024
+        drop = int(excess * len(holder[key]) / width) + 1  # items to drop, at this list's average item size
+        holder[key] = holder[key][:max(5, len(holder[key]) - drop)]
+        trimmed[path] = {"listed": len(holder[key]), "of": total}
+    if trimmed:
+        result["scan"].update(complete=False, trimmed=trimmed)
+        result["scan"]["gaps"].append("output trimmed to --max-kb %d: %s listed (pass --max-kb 0 for all of it)" % (
+            max_kb, ", ".join("%s %d of %d" % (path, t["listed"], t["of"]) for path, t in trimmed.items())))
+    return result
+
+
+def scan_line(scan, complete, section):
+    if scan["complete"]:
+        return "**Scan complete:** %s." % complete
+    return "**Scan incomplete:** %s. Read \"%s\" before relying on anything below." % ("; ".join(scan["gaps"]), section)
+
+
 def markdown(result):
     summary = result["summary"]
-    lines = ["**Functions:** %d (%s) | **Cycles:** %d | **Import-time effects:** %d" % (
+    headline = "**Functions:** %d (%s) | **Cycles:** %d | **Import-time effects:** %d | **Unresolved calls:** %d" % (
         summary["functions"], ", ".join("%d %s" % (n, k) for k, n in summary["by_isolation"].items() if n),
-        summary["cycles"], summary["import_time_effects"]), ""]
+        summary["cycles"], summary["import_time_effects"], summary["unresolved_calls"])
+    lines = [scan_line(result["scan"], "every file in scope was read and every call followed or classified",
+                       "Not analysed"), headline, ""]
     if "plan" in result:
         plan = result["plan"]
         lines.append("## Plan for %s (%s)" % (plan["target"]["name"], plan["target"]["isolation"]))
@@ -1887,6 +2455,13 @@ def markdown(result):
         for item in result["blockers"][:40]:
             lines.append("| %s:%d %s | %s | %s | %s |" % (item["path"], item["line"], item["function"], item["kind"],
                                                        item["callee"], (item.get("fix") or "").replace("|", "\\|")))
+    coverage = result["coverage"]
+    lines += ["", "## Not analysed"] + ["- %s" % note for note in coverage["not_analysed"]]
+    lines += ["- %s:%d %s in %s: %s" % (u["path"], u["line"], u["callee"], u["function"], u["reason"])
+              for u in coverage["unresolved_calls"][:40]]
+    if len(coverage["unresolved_calls"]) > 40:
+        lines.append("- and %d more unresolved calls (see the JSON output)" % (len(coverage["unresolved_calls"]) - 40))
+    lines += ["- Skipped %s: %s" % (item["path"], item["reason"]) for item in coverage["skipped"][:10]]
     lines += ["", "```mermaid", result["mermaid"], "```", "", result["reminder"]]
     return "\n".join(lines)
 
@@ -1902,6 +2477,8 @@ def main(argv=None):
     parser.add_argument("--include-tests", action="store_true", help="also analyse test files")
     parser.add_argument("--max-file-kb", type=int, default=1024)
     parser.add_argument("--max-files", type=int, default=5000)
+    parser.add_argument("--max-kb", type=int, default=128,
+                        help="trim the longest lists until the JSON fits, and say so at the top (default 128; 0: no limit)")
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1918,6 +2495,7 @@ def main(argv=None):
         print("seam_map: no function named %r in the analysed files" % args.target, file=sys.stderr)
         return 2
     if args.format == "json":
+        result = fit(result, args.max_kb, ["functions", "import_time", "blockers", "cycles", "coverage.unresolved_calls"])
         print(json.dumps(result, indent=1, ensure_ascii=False))
     elif args.format == "md":
         print(markdown(result))

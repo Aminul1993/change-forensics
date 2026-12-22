@@ -23,6 +23,7 @@ The template lists every section a report can have, in a fixed order. Number the
 **Recommendation:** <decision> | **Overall risk:** <at least> <level> | **Confidence:** <level> | **Coverage:** <level>, <n of m> relevant systems searched
 **Reach:** <n> software consumers, <n> reports or automations, <n> teams or workflows, of which <n> fail or receive bad data (potential ones not counted)
 **Worst failure:** <one sentence; if it is loud, also name the worst silent one>
+**Method:** <scored with blast_graph.py | scored by hand: why>
 Failures below are reasoned from the cited evidence. Nothing was executed.
 
 ## 2. Proposed change

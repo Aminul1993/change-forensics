@@ -16,6 +16,7 @@ For QUICK mode, or a narrow question about one path. About 25 lines.
 **Before shipping:** <numbered: the exact file:line that needs a metric, log or alert; the alert to fix>
 **Rollback:** <kill switch or not; what a rollback won't undo>
 **Not checked:** <systems outside the repository, and the read-only check that would settle each>
+**Method:** <telemetry_audit.py ran: its scan line, such as "incomplete: 4 calls into code outside the repository not followed" | checked by hand: why>
 Read-only: nothing was changed.
 ```
 
@@ -30,6 +31,7 @@ For a STANDARD or DEEP audit of a change. Drop sections that would be empty. Aim
 **Answer:** <would we notice, and how fast>
 **Verdict:** <ship | ship after the checklist | don't ship yet>
 **Branches:** <n> (<n> Silent Failure, <n> Dark Path, <n> Logged Only, <n> Unverified, <n> Monitored & Alerted) | **Highest risk:** <level> | **Coverage:** <...>
+**Method:** <telemetry_audit.py ran: its scan line | checked by hand: why>
 
 ## 2. Blind spots, worst first
 | # | Branch (file:line) | What happens when it fails | Telemetry | Why it isn't caught | Tier | Risk | Confidence |

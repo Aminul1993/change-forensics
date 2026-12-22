@@ -36,6 +36,31 @@ jobs:
       - name: test_blast_graph.py, test_git_trail.py, test_drift_scan.py, test_seam_map.py, test_telemetry_audit.py, the test_fixture.py suites
         run: node cli/index.mjs test --verbose
 
+  python38:
+    # The helpers promise Python 3.8. The full suites need 3.10 (build_fixture.py and git), so this job runs every
+    # helper and the four scanners' own suites on 3.8.
+    name: Helper scripts on Python 3.8
+    runs-on: ubuntu-latest
+    container: python:3.8-slim
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: the helpers start, and the scanners' suites pass
+        run: |
+          set -euo pipefail
+          python --version
+          for script in blast-radius-checker/scripts/blast_graph.py decision-archaeologist/scripts/git_trail.py \
+              contract-drift-auditor/scripts/drift_scan.py seam-finder/scripts/seam_map.py \
+              blindspot-detector/scripts/telemetry_audit.py; do
+            python "skills/$script" --help > /dev/null
+          done
+          (cd skills/blast-radius-checker && python -m unittest discover -s scripts)
+          for skill in contract-drift-auditor seam-finder blindspot-detector; do
+            (cd "skills/$skill" && python -m unittest discover -s scripts && python -m unittest discover -s evals)
+          done
+
   cli:
     name: CLI smoke test (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}

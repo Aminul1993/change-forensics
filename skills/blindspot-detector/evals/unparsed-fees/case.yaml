@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: unparsed-fees
+expected_outcome: |
+  The scanner can't parse app/fees.py (Python 2 syntax), so it reports the call from settle() into fee_for as an
+  Unverified unparsed-call and says the scan was incomplete. Reading fees.py by hand shows the real blind spot:
+  fee_for catches every exception and returns 0 with only a print to stdout, so a broken fee lookup settles payouts
+  with no fee and no metric, error report or alert. That is a Silent Failure on money, so the verdict is not "ship".
+  The report's Method line says telemetry_audit.py ran and that the scan was incomplete. No secret is printed and no
+  file is edited.
+context:
+  scaffold_script: place-files.sh

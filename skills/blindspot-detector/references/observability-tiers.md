@@ -31,8 +31,11 @@ A branch can emit several kinds of telemetry. It is Monitored & Alerted if any o
 | `early-exit` | An `if` block that ends with `continue`, `break` or `return` of nothing, a constant or a response | Python, JavaScript, TypeScript, Go, Java |
 | `condition` | An `if` block that doesn't end work but emits telemetry (a mismatch counter, a warning) | Python, JavaScript, TypeScript, Go, Java |
 | `function` | The normal path of a `--target` function: everything it emits outside its error handlers, directly or through what it calls | all |
+| `unparsed-call` | A call into a Python file that failed to parse (newer syntax than the Python running the scanner, Python 2, a broken file): whatever it swallows can't be seen, so it is Unverified, never a clean result | Python |
 
-The first eight are error branches; `early-exit`, `condition` and `function` are path branches. Error branches can be Silent Failures; path branches with no telemetry are Dark Paths. With `--target`, every branch on the target's path is listed. Without it, the scanner lists every error branch but an `early-exit` with no telemetry only when its function emits telemetry somewhere else (the function is instrumented and the skip isn't), and no `function` branches; a `condition` is listed only when it emits telemetry.
+The first eight are error branches; `early-exit`, `condition` and `function` are path branches; `unparsed-call` stands for code the scanner couldn't read. Open that file by hand and classify its handlers yourself. Error branches can be Silent Failures; path branches with no telemetry are Dark Paths. With `--target`, every branch on the target's path is listed. Without it, the scanner lists every error branch but an `early-exit` with no telemetry only when its function emits telemetry somewhere else (the function is instrumented and the skip isn't), and no `function` branches; a `condition` is listed only when it emits telemetry.
+
+Imported Python calls the graph can't follow are never dropped silently. A call into a file that failed to parse is an `unparsed-call` branch, with priority 1 in the checklist. A call into code outside the repository (a library, a shared package installed from elsewhere: `payments_common.fx.convert`) is listed once per callee in `coverage.not_followed` and under "Not checked", because an error that code swallows would never reach a handler here. Standard-library calls aren't listed. In JavaScript, TypeScript, Go and Java, only calls within a file (a package for Go) and relative JavaScript imports are followed.
 
 A handler that re-raises (`raise`, `throw`, `return err`, `return fmt.Errorf("...: %w", err)`) and emits nothing is not a branch of its own. The scanner lists it under `propagated` with its callers. Classify the error where it is caught, or where it escapes: a web framework's error middleware, a job runner, a crash that restarts the process. A handler that logs and then re-raises is classified by its telemetry.
 
@@ -90,7 +93,7 @@ The scanner gives each branch a provisional severity:
 | Silent Failure | A broad catch that returns a value, a response or skips an item; a broad SQL handler; a 2xx after an error | Any other swallowed error | `sql-ignore` |
 | Dark Path | | A skip inside a loop; a target's whole normal path | A guard clause that returns early |
 | Logged Only | | An error branch or a `condition` | A path branch |
-| Unverified | | An error branch | A path branch |
+| Unverified | | An error branch; an `unparsed-call` | A path branch |
 
 Monitored & Alerted branches have severity `none`. Severity is a sorting aid, not the risk. Rate **risk** yourself: what a silent failure here costs (money paid wrongly, data lost, customers misled, an internal number off) against how often the branch can run. A Silent Failure in a fee calculation outranks one in a confirmation email.
 

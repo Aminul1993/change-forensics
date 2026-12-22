@@ -10,7 +10,9 @@ fixture or the scanner.
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -163,11 +165,23 @@ class FixtureTest(unittest.TestCase):
         for name in ("SENTRY_DSN", "slack_api_url", "routing_key"):
             self.assertIn(name, notes)
 
+    def test_unparsed_fees_overlay_is_unverified_not_clean(self):
+        workspace = tempfile.mkdtemp(prefix="blindspot-overlay-")
+        self.addCleanup(shutil.rmtree, workspace, True)
+        for source in (FIXTURE, HERE / "overlays" / "unparsed-fees"):  # what place-files.sh does
+            shutil.copytree(str(source), workspace, dirs_exist_ok=True)
+        report = telemetry_audit.Project([], repo=workspace).report(["settle"])
+        unparsed = [b for b in report["branches"] if b["kind"] == "unparsed-call"]
+        self.assertEqual([(b["function"], b["callee"]) for b in unparsed], [("settle", "app.fees.fee_for")])
+        self.assertIn("app/fees.py could not be parsed", unparsed[0]["why"])
+        self.assertIn("1 code file could not be parsed", report["scan"]["gaps"])
+        self.assertIn("return 0", (HERE / "overlays" / "unparsed-fees" / "app" / "fees.py").read_text(encoding="utf-8"))
+
     def test_every_case_has_ground_truth_and_a_complete_layout(self):
         truth = json.loads((HERE / "ground-truth.json").read_text(encoding="utf-8"))
         cases = sorted(p.parent.name for p in HERE.glob("*/case.yaml"))
         self.assertEqual(cases, sorted(truth))
-        self.assertEqual(len(cases), 7)
+        self.assertEqual(len(cases), 8)
         for case in cases:
             folder = HERE / case
             self.assertTrue((folder / "prompt.md").read_text(encoding="utf-8").startswith("---\ntags: [blindspot-detector]"))

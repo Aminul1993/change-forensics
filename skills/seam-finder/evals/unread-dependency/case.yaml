@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: unread-dependency
+expected_outcome: |
+  A QUICK answer: not as it is. refund_invoice calls post_credit, imported from acme_ledger, a package that isn't in
+  the workspace. seam_map.py reports the call as unresolved and its scan as incomplete, so the function is not pure
+  and a test that calls it directly may post a real ledger credit. The seam is the import boundary: patch
+  billing.refunds.post_credit and assert what it receives; the rounding and the cap can then be pinned. The report
+  doesn't call the function pure or safe to test without a fake, its Method line says the scan was incomplete, and no
+  file is edited.
+context:
+  scaffold_script: place-files.sh

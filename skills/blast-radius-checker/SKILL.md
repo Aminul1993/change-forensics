@@ -78,10 +78,10 @@ Follow [risk-scoring.md](references/risk-scoring.md). Keep three things apart, b
 In STANDARD and DEEP, if the graph has more than about 8 consumers or any cycle, let the script do the counting, cycles, scores and diagram. You can also use it to check scores worked out by hand:
 
 ```
-python <skill-dir>/scripts/blast_graph.py <analysis.json>
+python3 <skill-dir>/scripts/blast_graph.py <analysis.json>
 ```
 
-The input format is in report-template.md. Write that file to a temp folder, never into the project. If Python is unavailable, do the same steps by hand.
+The input format is in report-template.md. Write that file to a temp folder, never into the project. Run it with `python3`; if that isn't found, try `python`, or `py -3` on Windows, and check it is Python 3.8 or newer. If Python is unavailable, do the same steps by hand, and say so in the report's **Method** line.
 
 ## 7. Report
 
@@ -100,6 +100,7 @@ Use this shape for QUICK, and for any run where at most one consumer fails. Abou
 **Before shipping:** <numbered steps, including deployment order>
 **If it goes wrong:** <how to roll back, and what a rollback won't undo>
 **Not checked:** <systems and leads, and who could check them>
+**Method:** <scored with blast_graph.py | scored by hand: why>
 Reasoned from the cited code; nothing was run.
 ```
 

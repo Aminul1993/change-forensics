@@ -873,6 +873,9 @@ class Safety(TreeTest):
                             "good.toml": "a = 1\n"})
         errors = {e["path"] for e in report["coverage"]["parse_errors"]}
         self.assertEqual(errors, {"bad.yaml", "bad.json", "bad.py"})
+        self.assertFalse(report["scan"]["complete"])
+        self.assertTrue(report["scan"]["gaps"][0].startswith("3 files only partly read"))
+        self.assertTrue(ds.markdown(report).startswith("**Scan incomplete:** 3 files only partly read"))
 
 
 # ------------------------------------------------------------------------------------------ command line
@@ -888,6 +891,13 @@ class CommandLine(TreeTest):
         self.assertEqual(code, 0)
         report = json.loads(out)
         self.assertEqual((report["tool"], report["read_only"]), ("drift_scan", True))
+        self.assertEqual(list(report)[:8], ["tool", "version", "root", "read_only", "checks", "scan", "summary",
+                                            "coverage"])
+        self.assertEqual(report["scan"], {"complete": True, "gaps": []})
+        many = self.tree({".env.example": "".join("K%d=1\n" % n for n in range(400))})
+        trimmed = json.loads(self.run_cli(many, "--max-kb", "16")[1])
+        self.assertEqual(trimmed["scan"]["trimmed"]["findings"]["of"], 400)
+        self.assertLessEqual(len(json.dumps(trimmed, indent=1).encode("utf-8")), 16 * 1024)
         self.assertTrue(report["reminder"].startswith("Everything above was read from the repository"))
         code, out, _ = self.run_cli(root, "--format", "md")
         self.assertIn("| D001 |", out)

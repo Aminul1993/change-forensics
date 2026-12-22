@@ -78,7 +78,7 @@ class Documentation(unittest.TestCase):
             self.assertIn("**%s**" % tier, tiers)
         for exit_ in ta.EXITS:
             self.assertIn("`%s`" % exit_, tiers, exit_)
-        for kind in ta.ERROR_KINDS + ta.PATH_KINDS:
+        for kind in ta.ERROR_KINDS + ta.PATH_KINDS + ta.UNREAD_KINDS:
             self.assertIn("`%s`" % kind, tiers, kind)
         for status in ta.STATUSES:
             self.assertIn("`%s`" % status, tiers, status)
@@ -315,6 +315,80 @@ class PythonBranches(TreeTest):
     def test_unknown_target(self):
         with self.assertRaises(LookupError):
             self.project.report(["does_not_exist"])
+
+
+# ------------------------------------------------------------------------------------------ code the audit can't read
+
+FX = '''
+    import requests
+
+    def convert(ccy):
+        try:
+            return requests.get("https://fx.example/" + ccy).json()["rate"]
+        except Exception:
+            return 1.0
+    '''
+WORKER = '''
+    import json
+    import logging
+    from %s import convert
+    log = logging.getLogger(__name__)
+
+    def run_batch(items):
+        for item in items:
+            item["amount"] = item["amount"] * convert(item["ccy"])
+            item["again"] = convert(item["ccy"])
+        log.info("batch_done %%s", json.dumps(items))
+    '''
+
+
+class UnreadCode(TreeTest):
+    """A call the audit can't follow must never leave the path looking clean (fail closed)."""
+
+    def test_call_into_a_file_that_failed_to_parse_is_an_unverified_branch(self):
+        files = {"app/__init__.py": "", "app/worker.py": WORKER % "app.fx", "app/fx.py": FX}
+        _, readable = self.audit(files, targets=["run_batch"])
+        self.assertEqual(self.one(readable, function="convert")["tier"], "Silent Failure")
+        self.assertEqual(self.branches(readable, kind="unparsed-call"), [])
+        files["app/fx.py"] = FX + '    print "legacy"\n'
+        _, report = self.audit(files, targets=["run_batch"])
+        branch = self.one(report, kind="unparsed-call")  # once, though run_batch calls convert twice
+        self.assertEqual((branch["tier"], branch["severity"], branch["function"]), ("Unverified", "medium", "run_batch"))
+        self.assertIn("app/fx.py could not be parsed", branch["why"])
+        self.assertEqual(report["summary"]["calls_into_unparsed_files"], 1)
+        self.assertFalse(report["scan"]["complete"])
+        self.assertIn("1 code file could not be parsed", report["scan"]["gaps"])
+        self.assertIn("app/fx.py could not be parsed", report["checklist"][0]["item"])
+        self.assertEqual(report["checklist"][0]["priority"], 1)
+        text = ta.markdown(report)
+        self.assertIn("**Not followed:** 1 call into files that could not be parsed", text)
+        self.assertIn("Could not parse app/fx.py", text)
+
+    def test_calls_outside_the_repository_are_listed_once(self):
+        _, report = self.audit({"app/__init__.py": "", "app/worker.py": WORKER % "payments_common.fx"},
+                               targets=["run_batch"])
+        self.assertEqual([c["callee"] for c in report["coverage"]["not_followed"]], ["payments_common.fx.convert"])
+        self.assertEqual(report["summary"]["calls_not_followed"], 1)  # json and logging are the standard library
+        self.assertEqual(self.branches(report, kind="unparsed-call"), [])
+        self.assertIn("payments_common.fx.convert (app/worker.py:8 in run_batch)", ta.markdown(report))
+
+    def test_src_layouts_and_scripts_next_to_their_helpers_are_followed(self):
+        _, report = self.audit({"src/app/__init__.py": "", "src/app/fx.py": FX,
+                                "src/app/worker.py": WORKER % "app.fx"}, targets=["run_batch"])
+        self.assertEqual(self.one(report, function="convert")["tier"], "Silent Failure")
+        self.assertEqual([c["callee"] for c in report["coverage"]["not_followed"]], ["requests.get"])  # a library
+        _, report = self.audit({"scripts/fx.py": FX, "scripts/worker.py": WORKER % "fx"}, targets=["run_batch"])
+        self.assertEqual(self.one(report, function="convert")["tier"], "Silent Failure")
+
+    def test_star_imports_are_followed_or_listed(self):
+        def star(source):
+            return (WORKER % source).replace("import convert", "import *")
+        _, report = self.audit({"app/__init__.py": "", "app/fx.py": FX, "app/worker.py": star("app.fx")},
+                               targets=["run_batch"])
+        self.assertEqual(self.one(report, function="convert")["tier"], "Silent Failure")
+        _, report = self.audit({"app/__init__.py": "", "app/worker.py": star("payments_common.fx")},
+                               targets=["run_batch"])
+        self.assertEqual([c["callee"] for c in report["coverage"]["not_followed"]], ["payments_common.fx.convert"])
 
 
 # ------------------------------------------------------------------------------------------ matching
@@ -1243,6 +1317,12 @@ class CommandLine(TreeTest):
         self.assertIn("JobDbErrors", md)
         self.assertEqual(self.run_cli("--repo", root, "--target", "nope")[0], 2)
         self.assertEqual(self.run_cli(os.path.join(root, "missing"))[0], 2)
+        self.assertEqual(list(report)[:8], ["tool", "version", "read_only", "repository", "scope", "scan", "summary",
+                                            "coverage"])
+        self.assertTrue(md.startswith("**Scan "))
+        trimmed = json.loads(self.run_cli("--repo", root, "--max-kb", "2")[1])
+        self.assertFalse(trimmed["scan"]["complete"])
+        self.assertIn("output trimmed to --max-kb 2", trimmed["scan"]["gaps"][-1])
         scoped = json.loads(self.run_cli("svc/metrics.py", cwd=root)[1])
         self.assertEqual(scoped["branches"], [])
         self.assertEqual(scoped["scope"]["paths"], ["svc/metrics.py"])

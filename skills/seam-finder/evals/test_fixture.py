@@ -9,7 +9,9 @@ planted seam and blocker with the expected tier. Run it after changing the fixtu
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -126,6 +128,20 @@ class FixtureTest(unittest.TestCase):
         for folder, _, names in os.walk(FIXTURE):
             for name in names:
                 self.assertNotIn("reconcile_ledger", Path(folder, name).read_text(encoding="utf-8"), name)
+
+    def test_unread_dependency_overlay_is_unresolved_not_pure(self):
+        workspace = tempfile.mkdtemp(prefix="seam-overlay-")
+        self.addCleanup(shutil.rmtree, workspace, True)
+        for source in (FIXTURE, HERE / "overlays" / "unread-dependency"):  # what place-files.sh does
+            shutil.copytree(str(source), workspace, dirs_exist_ok=True)
+        project = seam_map.Project([workspace])
+        refund = [r for r in project.records if r["qualname"] == "refund_invoice"][0]
+        self.assertEqual(refund["isolation"], "Preprocessing Seam")
+        site = [s for s in refund["effects"] if s["category"] == "unresolved"][0]
+        self.assertEqual((site["callee"], site["patch_target"]), ("acme_ledger.post_credit(...)", "billing.refunds.post_credit"))
+        report = project.report(target="refund_invoice")
+        self.assertFalse(report["scan"]["complete"])
+        self.assertNotIn("It reaches no side effect", json.dumps(report["plan"]))
 
     def test_every_case_has_ground_truth_and_a_complete_layout(self):
         truth = json.loads((HERE / "ground-truth.json").read_text(encoding="utf-8"))

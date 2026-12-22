@@ -357,6 +357,277 @@ class PythonEdgeCases(TreeTest):
         self.assertEqual([r["qualname"] for r in project.records], ["ok"])
 
 
+# ------------------------------------------------------------------------------------------ code the scan can't read
+
+GATEWAY = '''
+    import requests
+
+    def charge(customer, amount):
+        return requests.post("https://pay.example/charge", json={"c": customer, "a": amount})
+    '''
+BILLING = '''
+    from pkg.gateway import charge
+
+    def total(items):
+        return sum(i["price"] for i in items)
+
+    def run_invoice(items, customer):
+        amount = total(items)
+        return charge(customer, amount)
+    '''
+
+
+class UnreadCode(TreeTest):
+    """A call into code the scan didn't read must never leave its caller looking pure (fail closed)."""
+
+    def unresolved(self, record):
+        return self.sites(record, category="unresolved")
+
+    def test_calls_into_unknown_libraries_are_unresolved(self):
+        project = self.project({"notify.py": '''
+            import acme_mailer
+            import kafka
+            import openai
+            from twilio_like import Client
+
+            def send_receipt(order):
+                body = "Thanks %s" % order["id"]
+                acme_mailer.deliver(order["email"], body)
+                Client().messages.create(to=order["phone"], body=body)
+                return body
+
+            def publish(event):
+                producer = kafka.KafkaProducer()
+                producer.send("events", event)
+
+            def ask(prompt):
+                return openai.chat.completions.create(model="m", messages=[prompt])
+
+            def build():
+                return Client()
+            '''})
+        receipt = self.fn(project, "send_receipt")
+        self.assertNotEqual(receipt["isolation"], "pure")
+        self.assertEqual({s["callee"] for s in self.unresolved(receipt)},
+                         {"acme_mailer.deliver(...)", "twilio_like.Client().messages.create"})
+        site = self.unresolved(receipt)[0]
+        self.assertEqual((site["tier"], site["patch_target"]), ("Preprocessing Seam", "notify.acme_mailer"))
+        self.assertIn("not in the analysed files", site["unresolved"])
+        self.assertTrue(site["fix"].startswith("Not analysed"))
+        for name in ("publish", "ask"):
+            self.assertEqual(len(self.unresolved(self.fn(project, name))), 1, name)
+        self.assertEqual(self.fn(project, "build")["isolation"], "pure")  # building an object does nothing yet
+        report = project.report(target="send_receipt")
+        self.assertTrue(report["plan"]["steps"][0]["step"].startswith("Read what the scan could not"))
+        self.assertNotIn("It reaches no side effect", json.dumps(report["plan"]))
+        self.assertEqual(report["summary"]["unresolved_calls"], 4)
+        self.assertEqual(len(report["coverage"]["unresolved_calls"]), 4)
+        text = sm.markdown(report)
+        self.assertIn("**Unresolved calls:** 4", text)
+        self.assertIn("## Not analysed", text)
+
+    def test_callee_in_a_file_that_failed_to_parse_is_unresolved(self):
+        project = self.project({"pkg/__init__.py": "", "pkg/billing.py": BILLING,
+                                "pkg/gateway.py": GATEWAY + '    print "legacy"\n'})
+        run = self.fn(project, "run_invoice")
+        self.assertEqual(run["isolation"], "Preprocessing Seam")
+        self.assertIn("pkg/gateway.py could not be parsed", self.unresolved(run)[0]["unresolved"])
+        self.assertEqual(self.fn(project, "total")["isolation"], "pure")
+        report = project.report(target="run_invoice")
+        self.assertIn("not analysed", report["plan"]["target"]["why"])
+        text = sm.markdown(report)
+        self.assertIn("pkg/gateway.py:", text.split("## Not analysed")[1])
+
+    def test_callee_outside_the_paths_given_is_unresolved_and_inside_is_followed(self):
+        root = self.tree({"pkg/__init__.py": "", "pkg/billing.py": BILLING, "pkg/gateway.py": GATEWAY})
+        alone = sm.Project([os.path.join(root, "pkg", "billing.py")])
+        self.assertEqual(len(self.unresolved(self.fn(alone, "run_invoice"))), 1)
+        for paths in ([root], [os.path.join(root, "pkg")]):  # a package analysed on its own still resolves pkg.gateway
+            project = sm.Project(paths)
+            run = self.fn(project, "run_invoice")
+            self.assertEqual(self.unresolved(run), [], paths)
+            self.assertIn("network", run["transitive"])
+
+    def test_standard_library_known_pure_libraries_and_project_code_stay_pure(self):
+        project = self.project({"shop/__init__.py": "", "shop/money.py": '''
+            class Money:
+                def __init__(self, cents):
+                    self.cents = cents
+            ''', "shop/calc.py": '''
+            import json, math
+            import numpy as np
+            from decimal import Decimal
+            from pydantic import BaseModel
+            from .money import Money
+
+            def summary(values):
+                return json.dumps({"mean": float(np.mean(values)), "top": math.ceil(max(values)),
+                                   "money": Money(int(Decimal("1.5") * 100)).cents})
+            '''})
+        self.assertEqual(self.fn(project, "summary")["isolation"], "pure")
+
+    def test_star_imports_are_followed_or_unresolved(self):
+        project = self.project({"pkg/__init__.py": "", "pkg/gateway.py": GATEWAY, "pkg/use.py": '''
+            from pkg.gateway import *
+            from acme_sdk import *
+
+            def pay(customer):
+                return charge(customer, 10)
+
+            def notify(customer):
+                local = [customer]
+                return send_sms(local)
+            '''})
+        pay = self.fn(project, "pay")
+        self.assertIn("network", pay["transitive"])
+        notify = self.unresolved(self.fn(project, "notify"))
+        self.assertEqual([s["callee"] for s in notify], ["send_sms(...)"])
+        self.assertEqual(notify[0]["patch_target"], "pkg.use.send_sms")
+
+    def test_objects_other_modules_build_at_import(self):
+        project = self.project({"app/__init__.py": "", "app/db.py": '''
+            import re
+            import sqlite3
+            import acme
+            conn = sqlite3.connect("x.db")
+            client = acme.make_client()
+            CODE = re.compile("[A-Z]+")
+            ''', "app/jobs.py": '''
+            from app.db import conn, client, CODE
+
+            def save(row):
+                return conn.execute("INSERT 1", row)
+
+            def push(row):
+                return client.send(row)
+
+            def valid(code):
+                return bool(CODE.match(code))
+            '''})
+        save = self.fn(project, "save")["effects"]
+        self.assertEqual([(s["category"], s["via"]) for s in save], [("database", "imported name")])
+        push = self.unresolved(self.fn(project, "push"))
+        self.assertIn("an object made by acme.make_client", push[0]["unresolved"])
+        self.assertEqual(self.fn(project, "valid")["isolation"], "pure")
+
+    def test_inherited_methods_of_library_classes_are_unresolved(self):
+        project = self.project({"shop/__init__.py": "", "shop/models.py": '''
+            from django.db import models
+            class Order(models.Model):
+                def label(self):
+                    return "order"
+            ''', "shop/reports.py": '''
+            from shop.models import Order
+            def monthly():
+                return Order.objects.filter(status="paid").count()
+            def name():
+                return Order().label()
+            '''})
+        site = self.unresolved(self.fn(project, "monthly"))[0]
+        self.assertIn("Order.objects.filter is not defined in shop/models.py", site["unresolved"])
+        self.assertEqual(self.fn(project, "name")["isolation"], "pure")
+
+    def test_import_time_calls_into_unread_code(self):
+        project = self.project({"svc.py": '''
+            import company_db
+            from flask import Flask
+            app = Flask(__name__)
+            DB = company_db.connect("dsn")
+            NAMES = [m.upper() for m in ["a", "b"]]
+
+            def handler(x):
+                return x + 1
+            '''})
+        handler = self.fn(project, "handler")
+        self.assertEqual(handler["isolation"], "pure")
+        self.assertEqual(handler["import_status"], "needs setup")
+        self.assertEqual([b["callee"] for b in handler["import_blockers"]], ["company_db.connect"])
+        self.assertTrue(handler["import_blockers"][0]["fix"].startswith("Not analysed"))
+
+    def test_javascript_imports_are_followed_classified_or_unresolved(self):
+        project = self.project({"web/gateway.js": '''
+            export function charge(total) { return fetch("/charge?total=" + total); }
+            ''', "web/notify.js": '''
+            import { deliver } from 'acme-mailer';
+            import Twilio from 'twilio-like';
+            import * as gw from './gateway';
+            import { charge as pay } from './gateway.js';
+            import { refund } from './missing';
+            import fsp from 'node:fs/promises';
+            import _ from 'lodash';
+            const { createClient } = require('acme-mailer');
+            const client = createClient();
+
+            export function sendReceipt(order) {
+              deliver(order.email, "Thanks");
+              new Twilio().messages.create({ to: order.phone });
+              return order.id;
+            }
+            export function settle(order) { gw.charge(order.total); return pay(order.total); }
+            export function undo(order) { return refund(order.id); }
+            export function save(order) { return fsp.writeFile("/tmp/o", order.id); }
+            export function total(items) { return _.sum(items); }
+            '''})
+        receipt = self.unresolved(self.fn(project, "sendReceipt"))
+        self.assertEqual([s["via"] for s in receipt], ["global or module function", "object from an imported call"])
+        self.assertIn("package 'acme-mailer' is not analysed", receipt[0]["unresolved"])
+        settle = self.fn(project, "settle")
+        self.assertEqual(self.unresolved(settle), [])
+        self.assertIn("network", settle["transitive"])  # through gateway.js
+        self.assertIn("web/missing is not in the analysed files", self.unresolved(self.fn(project, "undo"))[0]["unresolved"])
+        self.assertEqual({s["category"] for s in self.fn(project, "save")["effects"]}, {"filesystem"})
+        self.assertEqual(self.fn(project, "total")["isolation"], "pure")
+        self.assertEqual(self.fn(project, "total")["import_status"], "needs setup")  # createClient() runs at load
+        plan = project.report(target="total")["plan"]
+        self.assertTrue(plan["steps"][-2]["step"].startswith("Check the calls it makes"))
+        self.assertNotIn("It reaches no side effect", json.dumps(plan))
+
+    def test_go_and_java_imports(self):
+        project = self.project({"go.mod": "module example.com/shop\n\ngo 1.22\n", "billing/charge.go": '''
+            package billing
+            import "net/http"
+            func Charge(url string) error { _, err := http.Get(url); return err }
+            ''', "worker/run.go": '''
+            package worker
+            import (
+                "strings"
+                "example.com/shop/billing"
+                mail "github.com/acme/mailer/v2"
+            )
+            func Run(to string) error {
+                mail.Send(strings.ToUpper(to))
+                return billing.Charge(to)
+            }
+            ''', "src/com/acme/Mailer.java": '''
+            package com.acme;
+            public class Mailer {
+                public static void deliver(String to) { HttpClient.newHttpClient(); }
+            }
+            ''', "src/com/acme/Service.java": '''
+            package com.acme.app;
+            import com.acme.Mailer;
+            import com.vendor.Sms;
+            import java.util.List;
+            public class Service {
+                public void notify(String to) {
+                    Mailer.deliver(to);
+                    Sms.text(to);
+                    new Sms().ping();
+                    List.of(to);
+                }
+            }
+            '''})
+        run = self.fn(project, "Run")
+        self.assertIn("network", run["transitive"])  # billing.Charge, in the same module
+        sites = self.unresolved(run)
+        self.assertEqual([s["callee"] for s in sites], ["mail.Send"])
+        self.assertIn("package github.com/acme/mailer/v2 is not analysed", sites[0]["unresolved"])
+        service = self.fn(project, "Service.notify")
+        self.assertIn("network", service["transitive"])  # Mailer.deliver, imported from an analysed class
+        self.assertEqual([s["unresolved"] for s in self.unresolved(service)],
+                         ["class com.vendor.Sms is not analysed"] * 2)
+
+
 # ------------------------------------------------------------------------------------------ other languages
 
 class OtherLanguages(TreeTest):
@@ -520,6 +791,28 @@ class PlanAndOutput(TreeTest):
         text = sm.markdown(self.analysis.report(target="place"))
         for heading in ("## Plan for place", "## Safest characterization targets first", "## Coupling blockers", "```mermaid"):
             self.assertIn(heading, text)
+
+    def test_what_the_scan_missed_comes_first(self):
+        report = self.analysis.report(target="place")
+        self.assertEqual(list(report)[:6], ["tool", "version", "read_only", "scan", "summary", "coverage"])
+        self.assertEqual(report["scan"], {"complete": True, "gaps": []})
+        self.assertTrue(sm.markdown(report).startswith("**Scan complete:**"))
+        broken = self.project({"bad.py": "def (:\n", "good.py": "import acme\ndef ok():\n    return acme.go()\n"})
+        report = broken.report()
+        self.assertFalse(report["scan"]["complete"])
+        self.assertEqual(report["scan"]["gaps"], ["1 Python file could not be parsed",
+                                                  "1 call into code this scan couldn't read (unresolved)"])
+        self.assertTrue(sm.markdown(report).startswith("**Scan incomplete:** 1 Python file could not be parsed"))
+
+    def test_long_output_is_trimmed_and_says_so(self):
+        project = self.project({"many.py": "".join("import os\ndef g%d(x):\n    return os.getenv('V%d') or x\n" % (n, n)
+                                                   for n in range(300))})
+        report = sm.fit(project.report(), 32, ["functions", "import_time", "blockers"])
+        self.assertLessEqual(len(json.dumps(report, indent=1).encode("utf-8")), 32 * 1024)
+        self.assertFalse(report["scan"]["complete"])
+        self.assertEqual(report["scan"]["trimmed"]["functions"]["of"], 300)
+        self.assertIn("output trimmed to --max-kb 32", report["scan"]["gaps"][-1])
+        self.assertEqual(sm.fit(project.report(), 0, ["functions"])["summary"]["functions"], 300)
 
 
 # ------------------------------------------------------------------------------------------ safety

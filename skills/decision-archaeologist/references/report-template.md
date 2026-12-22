@@ -15,6 +15,7 @@ Use this structure and drop any section that would be empty or that only repeats
 **Decided by:** <name, and the source that says so> | not recorded; the change was made by <name>
 **Approved by:** <name and how: an approved review, a sign-off, an ADR status> (only if a source shows it)
 **Status:** <live in production | merged, not deployed | reverted | superseded | temporary> (<source>, <date and kind>)
+**Method:** <git_trail.py traced the history; its warnings, such as a shallow clone | traced by hand: why>
 
 ### Context
 <the problem at the time, and who raised it, with sources>

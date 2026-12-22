@@ -15,6 +15,7 @@ For QUICK mode, or a narrow question about one function or module. About 25 line
 
 **First test:** <the safest characterization test to write first, what it senses>
 **Could not analyse statically:** <dynamic dispatch, code outside the folder, library behaviour>
+**Method:** <seam_map.py ran: its scan line, such as "incomplete: 2 calls into code this scan couldn't read" | analysed by hand: why>
 Read-only: nothing was changed, and no test file was written.
 ```
 
@@ -29,6 +30,7 @@ For a STANDARD or DEEP analysis of a module or a change. Drop sections that woul
 **Answer:** <where to characterize first, and what has to happen before the change is safe>
 **Target:** <function> | **Isolation:** <tier> | **Import:** <status>
 **Functions analysed:** <n> (<n> pure, <n> Clean Seam, <n> Preprocessing Seam, <n> Tangled, <n> Opaque) | **Coverage:** <...>
+**Method:** <seam_map.py ran: its scan line | analysed by hand: why>
 
 ## 2. Side-effect boundaries
 | Function (file:line) | Decision points | Effects (direct / reached) | Isolation | Import |

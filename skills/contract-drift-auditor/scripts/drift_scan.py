@@ -3255,7 +3255,21 @@ def scan(root, checks=CHECKS, excludes=(), max_file_kb=1024, max_files=20000):
     for item in findings:
         by_check[item["check"]] = by_check.get(item["check"], 0) + 1
     aligned["sql"] = sorted(aligned["sql"])
-    return {
+    gaps = []
+    if facts.parse_errors:
+        gaps.append(plural(len(facts.parse_errors), "file") + " only partly read (parse errors; code falls back to "
+                    "patterns, a config file's keys may be missing)")
+    if facts.skipped:
+        gaps.append(plural(len(facts.skipped), "file") + " skipped (too large, binary, unreadable or a symlink)")
+    if facts.limit_hit:
+        gaps.append("stopped at --max-files, so the rest of the tree was not read")
+    if facts.graphql:
+        gaps.append(plural(len(facts.graphql), "GraphQL schema") + " not parsed")
+    if facts.unparsed_migrations:
+        gaps.append(plural(len({m["path"] for m in facts.unparsed_migrations}), "migration") + " in a format not parsed")
+    if facts.compose_env_files:
+        gaps.append("Compose env_file contents may set variables the scan can't see")
+    report = {
         "tool": "drift_scan", "version": VERSION, "root": root, "read_only": True, "checks": list(checks),
         "summary": {"findings": len(findings), "by_tier": by_tier, "by_check": by_check,
                     "silent": sum(1 for f in findings if f["signal"] == "silent"),
@@ -3281,11 +3295,58 @@ def scan(root, checks=CHECKS, excludes=(), max_file_kb=1024, max_files=20000):
         "elapsed_seconds": round(time.time() - started, 2),
         "reminder": REMINDER,
     }
+    return lead_with_scan(report, gaps)
+
+
+def plural(count, noun):
+    return "%d %s%s" % (count, noun, "" if count == 1 else "s")
+
+
+def lead_with_scan(report, gaps):
+    """Put what the run couldn't do first, then the summary and the coverage: a reader whose tool cuts long output
+    keeps the top, so the caveats must be there, not at the end."""
+    out = {key: report[key] for key in ("tool", "version", "root", "read_only", "checks")}
+    out["scan"] = {"complete": not gaps, "gaps": gaps}
+    out["summary"], out["coverage"] = report["summary"], report["coverage"]
+    out.update((key, value) for key, value in report.items() if key not in out)
+    return out
+
+
+def fit(report, max_kb, paths):
+    """Shorten the longest of the given lists until the JSON fits in max_kb, and say so in report["scan"]."""
+    def size():
+        return len(json.dumps(report, indent=1, ensure_ascii=False, default=str).encode("utf-8"))
+
+    trimmed = {}
+    while max_kb and size() > max_kb * 1024:
+        lists = []
+        for path in paths:
+            parent, _, key = path.rpartition(".")
+            holder = report
+            for part in filter(None, parent.split(".")):
+                holder = holder.get(part, {})
+            if isinstance(holder.get(key), list) and len(holder[key]) > 5:
+                lists.append((len(json.dumps(holder[key], indent=1, ensure_ascii=False, default=str).encode("utf-8")),
+                              path, holder, key))
+        if not lists:
+            break
+        width, path, holder, key = max(lists, key=lambda item: item[0])
+        total = trimmed.get(path, {}).get("of", len(holder[key]))
+        drop = int((size() - max_kb * 1024) * len(holder[key]) / width) + 1  # at this list's average item size
+        holder[key] = holder[key][:max(5, len(holder[key]) - drop)]
+        trimmed[path] = {"listed": len(holder[key]), "of": total}
+    if trimmed:
+        report["scan"].update(complete=False, trimmed=trimmed)
+        report["scan"]["gaps"].append("output trimmed to --max-kb %d: %s listed (pass --max-kb 0 for all of it)" % (
+            max_kb, ", ".join("%s %d of %d" % (path, t["listed"], t["of"]) for path, t in trimmed.items())))
+    return report
 
 
 def markdown(report):
-    summary, coverage = report["summary"], report["coverage"]
-    lines = ["**Scanned** %s: %d files, %d candidate findings (%s), %d silent." % (
+    summary, coverage, scan = report["summary"], report["coverage"], report["scan"]
+    lines = ["**Scan complete:** every file in scope was read." if scan["complete"] else
+             "**Scan incomplete:** %s. Read \"Not compared\" before relying on anything below." % "; ".join(scan["gaps"]),
+             "**Scanned** %s: %d files, %d candidate findings (%s), %d silent." % (
         report["root"], coverage["files_read"], summary["findings"],
         ", ".join("%d %s" % (n, tier) for tier, n in summary["by_tier"].items() if n) or "none", summary["silent"]),
         "**Aligned:** %s" % ", ".join("%d %s" % (n, key) for key, n in summary["aligned"].items()), "",
@@ -3300,6 +3361,9 @@ def markdown(report):
         lines.append("| " + " | ".join(str(cell).replace("|", "\\|") for cell in row) + " |")
     if coverage["notes"] or coverage["not_checked"]:
         lines += ["", "**Not compared:**"] + ["- %s" % note for note in coverage["notes"] + coverage["not_checked"]]
+        lines += ["- Partly read %s:%s (%s)" % (e["path"], e.get("line") or "?", e.get("error") or "parse error")
+                  for e in coverage["parse_errors"][:10]]
+        lines += ["- Skipped %s: %s" % (e["path"], e["reason"]) for e in coverage["skipped"][:10]]
     lines += ["", report["reminder"]]
     return "\n".join(lines)
 
@@ -3312,6 +3376,8 @@ def main(argv=None):
     parser.add_argument("--exclude", action="append", default=[], help="glob of paths to skip (repeatable)")
     parser.add_argument("--max-file-kb", type=int, default=1024, help="skip files larger than this (default 1024)")
     parser.add_argument("--max-files", type=int, default=20000, help="stop after this many files (default 20000)")
+    parser.add_argument("--max-kb", type=int, default=128,
+                        help="trim the longest lists until the JSON fits, and say so at the top (default 128; 0: no limit)")
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -3326,6 +3392,9 @@ def main(argv=None):
         return 2
     install_read_only_guard()
     report = scan(args.root, checks, args.exclude, args.max_file_kb, args.max_files)
+    if args.format == "json":
+        report = fit(report, args.max_kb, ["findings", "aligned.env", "aligned.config", "aligned.routes",
+                                           "aligned.sql_tables", "inventory.dynamic_env_reads", "also_noticed"])
     print(json.dumps(report, indent=1, ensure_ascii=False, default=str) if args.format == "json" else markdown(report))
     return 0
 

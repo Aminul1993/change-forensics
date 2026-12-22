@@ -15,7 +15,8 @@ For QUICK mode, and for a narrow question about one key, field or endpoint. Abou
 
 **To settle the Unverified items:** <the exact read-only check for each, and who can run it>
 **Not compared:** <sources you couldn't reach, and why>
-Read-only: nothing was changed. <name the bundled scanner if you ran it>
+**Method:** <drift_scan.py ran: its scan line, such as "complete" or "incomplete: 2 files only partly read" | compared by hand: why>
+Read-only: nothing was changed.
 ```
 
 ## Full report
@@ -30,6 +31,7 @@ For a STANDARD or DEEP audit of a module, service or contract. Drop sections tha
 **Findings:** <n> Confirmed Drift, <n> Unenforced Constraint, <n> Stale Documentation, <n> Unverified, <n> Aligned
 **Highest risk:** <at least> <level> | **Coverage:** <level>, <n of m> relevant sources compared
 **Worst finding:** <one sentence: what breaks or stays wrong, for whom, and whether anyone would notice>
+**Method:** <drift_scan.py ran: its scan line | compared by hand: why>
 
 ## 2. Scope and sources
 | Source | Kind | Status | Note |

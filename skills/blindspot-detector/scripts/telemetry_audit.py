@@ -29,6 +29,7 @@ Exit codes: 0 = audited, 2 = bad arguments, unreadable paths, or --target not fo
 import argparse
 import ast
 import bisect
+import builtins
 import difflib
 import fnmatch
 import json
@@ -47,6 +48,7 @@ FAMILIES = ("metrics", "statsd", "logs", "errors", "traces")
 ERROR_KINDS = ("except", "suppress", "catch", "promise-catch", "err-check", "ignored-error", "sql-exception",
                "sql-ignore")
 PATH_KINDS = ("early-exit", "condition", "function")
+UNREAD_KINDS = ("unparsed-call",)  # a call into project code the audit couldn't read
 EXITS = ("pass", "continue", "break", "return", "return constant", "return response", "return value",
          "falls through", "re-raise", "re-raise on some paths", "crash", "ignored", "handled by a function")
 FALLBACK_EXITS = ("continue", "break", "return", "return constant", "return response", "return value")
@@ -66,6 +68,30 @@ SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "bower_components", "vendor"
              ".eggs", ".terraform"}
 TEST_DIRS = {"test", "tests", "spec", "specs", "__tests__", "e2e", "testing"}
 TEST_FILE = re.compile(r"^(test_.+|.+_test|.+\.(test|spec)|.+Tests?|conftest)\.\w+$")
+# Standard-library modules: calls into them are not "code outside the repository" worth listing.
+STDLIB = frozenset((
+    'abc', 'aifc', 'antigravity', 'argparse', 'array', 'ast', 'asynchat', 'asyncio', 'asyncore', 'atexit',
+    'audioop', 'base64', 'bdb', 'binascii', 'bisect', 'builtins', 'bz2', 'cProfile', 'calendar', 'cgi', 'cgitb',
+    'chunk', 'cmath', 'cmd', 'code', 'codecs', 'codeop', 'collections', 'colorsys', 'compileall', 'concurrent',
+    'configparser', 'contextlib', 'contextvars', 'copy', 'copyreg', 'crypt', 'csv', 'ctypes', 'curses',
+    'dataclasses', 'datetime', 'dbm', 'decimal', 'difflib', 'dis', 'distutils', 'doctest', 'email', 'encodings',
+    'ensurepip', 'enum', 'errno', 'faulthandler', 'fcntl', 'filecmp', 'fileinput', 'fnmatch', 'fractions', 'ftplib',
+    'functools', 'gc', 'genericpath', 'getopt', 'getpass', 'gettext', 'glob', 'graphlib', 'grp', 'gzip', 'hashlib',
+    'heapq', 'hmac', 'html', 'http', 'idlelib', 'imaplib', 'imghdr', 'imp', 'importlib', 'inspect', 'io',
+    'ipaddress', 'itertools', 'json', 'keyword', 'lib2to3', 'linecache', 'locale', 'logging', 'lzma', 'mailbox',
+    'mailcap', 'marshal', 'math', 'mimetypes', 'mmap', 'modulefinder', 'msilib', 'msvcrt', 'multiprocessing',
+    'netrc', 'nis', 'nntplib', 'nt', 'ntpath', 'nturl2path', 'numbers', 'opcode', 'operator', 'optparse', 'os',
+    'ossaudiodev', 'pathlib', 'pdb', 'pickle', 'pickletools', 'pipes', 'pkgutil', 'platform', 'plistlib', 'poplib',
+    'posix', 'posixpath', 'pprint', 'profile', 'pstats', 'pty', 'pwd', 'py_compile', 'pyclbr', 'pydoc',
+    'pydoc_data', 'pyexpat', 'queue', 'quopri', 'random', 're', 'readline', 'reprlib', 'resource', 'rlcompleter',
+    'runpy', 'sched', 'secrets', 'select', 'selectors', 'shelve', 'shlex', 'shutil', 'signal', 'site', 'smtpd',
+    'smtplib', 'sndhdr', 'socket', 'socketserver', 'spwd', 'sqlite3', 'sre_compile', 'sre_constants', 'sre_parse',
+    'ssl', 'stat', 'statistics', 'string', 'stringprep', 'struct', 'subprocess', 'sunau', 'symtable', 'sys',
+    'sysconfig', 'syslog', 'tabnanny', 'tarfile', 'telnetlib', 'tempfile', 'termios', 'textwrap', 'this',
+    'threading', 'time', 'timeit', 'tkinter', 'token', 'tokenize', 'tomllib', 'trace', 'traceback', 'tracemalloc',
+    'tty', 'turtle', 'turtledemo', 'types', 'typing', 'unicodedata', 'unittest', 'urllib', 'uu', 'uuid', 'venv',
+    'warnings', 'wave', 'weakref', 'webbrowser', 'winreg', 'winsound', 'wsgiref', 'xdrlib', 'xml', 'xmlrpc',
+    'zipapp', 'zipfile', 'zipimport', 'zlib', 'zoneinfo', '__future__'))
 
 
 # ------------------------------------------------------------------------------- read-only guard
@@ -978,7 +1004,7 @@ def new_record(path, qualname, name, line, end, lang, symbol):
     return {"id": "%s:%s" % (path, qualname), "path": path, "line": line, "end": end, "name": name,
             "qualname": qualname, "lang": lang, "symbol": symbol, "emissions": [], "calls": [], "branches": [],
             "gates": [], "state_changes": [], "settings": [], "sql_calls": [], "reads_loaded": [],
-            "reads_env_at_call": []}
+            "reads_env_at_call": [], "unfollowed": []}
 
 
 def emission(kind, family, path, line, at, function, **fields):
@@ -1107,6 +1133,7 @@ class PyModule:
         self.package = self.module if rel.endswith("__init__.py") else self.module.rpartition(".")[0]
         self.aliases, self.toplevel, self.records, self.notes = {}, set(), [], []
         self.imported_roots = set()
+        self.star_sources, self.star_unread, self.bound = [], [], set()
         self.current = None
 
     # ---------------------------------------------------------------- module level
@@ -1142,6 +1169,8 @@ class PyModule:
                 base = self.resolve_relative(node.level, node.module) if node.level else (node.module or "")
                 self.imported_roots.add(base.split(".")[0])
                 for alias in node.names:
+                    if alias.name == "*" and base and base not in self.star_sources:
+                        self.star_sources.append(base)
                     if alias.name != "*":
                         self.aliases[alias.asname or alias.name] = (base + "." if base else "") + alias.name
         for node in self.module_statements():
@@ -1262,6 +1291,10 @@ class PyModule:
         record = new_record(self.rel, qual, node.name, node.lineno, node.end_lineno, "python", self.module + "." + qual)
         record["cls"] = cls
         self.current = record
+        self.bound = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
+        self.bound |= {n.arg for n in ast.walk(node) if isinstance(n, ast.arg)}
+        self.bound |= {n.name for n in ast.walk(node) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                                                        ast.ClassDef, ast.ExceptHandler)) and n.name}
         for decorator in node.decorator_list:
             self.scan(decorator, Ctx())
         self.walk(node.body, Ctx())
@@ -1339,7 +1372,12 @@ class PyModule:
                 callee = self.module + "." + record["cls"] + "." + callee[5:]
             elif callee.startswith("cls.") and record.get("cls"):
                 callee = self.module + "." + record["cls"] + "." + callee[4:]
-            record["calls"].append(("py", callee, call.lineno, list(ctx.gates)))
+            head = (dotted(call.func) or "").split(".")[0]
+            imported = head in self.aliases
+            if not imported and self.star_unread and head and head not in self.toplevel and head not in self.bound \
+                    and not hasattr(builtins, head):
+                callee, imported = self.star_unread[0] + "." + callee, True  # can only come from `from x import *`
+            record["calls"].append(("py", callee, call.lineno, list(ctx.gates), imported))
 
     def sql_literal(self, value, line):
         record = self.current
@@ -3009,6 +3047,7 @@ class Project:
         self.loaded_at_import, self.gates = {}, []
         self.records, self.notes, self.parse_errors, self.skipped = [], [], [], []
         self.tests_skipped, self.limit_hit, self.languages = 0, False, defaultdict(int)
+        self.unparsed, self.py_modules = {}, set()
         self.configs = Configs()
         self.migrations, self.pattern_files, self.addressed = [], {}, []
         files = self.discover(list(excludes), include_tests, max_files)
@@ -3024,10 +3063,12 @@ class Project:
             if kind == "code":
                 self.languages[lang] += 1
                 if lang == "python":
+                    self.py_modules.add(module_name(rel))
                     try:
                         modules.append(PyModule(self, rel, text, ast.parse(text)))
                     except (SyntaxError, ValueError, RecursionError) as error:
                         self.parse_errors.append(loc(rel, getattr(error, "lineno", None), error=clip(str(error), 120)))
+                        self.unparsed[module_name(rel)] = self.parse_errors[-1]
                 else:
                     self.pattern_files[rel] = PatternFile(self, rel, lang, text)
                     if lang == "sql":
@@ -3036,6 +3077,7 @@ class Project:
                 self.read_config(rel, lang, text)
         for module in modules:
             module.prepass()
+        self.resolve_star_imports(modules)
         for module in modules:
             self.records += module.analyse()
             self.notes += module.notes
@@ -3054,6 +3096,24 @@ class Project:
         self.resolve_gates()
         self.check_alerts()
         self.index_watchers()
+
+    @staticmethod
+    def resolve_star_imports(modules):
+        """`from x import *`: an analysed module's public names become aliases; any other source is remembered, so a
+        call to a name only it can provide is listed as not followed instead of vanishing."""
+        by_name = {module.module: module for module in modules}
+        for module in modules:
+            folder = module.module.rpartition(".")[0]
+            for source in module.star_sources:
+                target = next((by_name[name] for name in [source] + ["%s.%s" % (base, source) for base in
+                                                                       ([folder] if folder else []) + ["src", "lib"]]
+                               if name in by_name), None)
+                if target is not None:
+                    for name in target.toplevel:
+                        if not name.startswith("_") and name not in module.aliases and name not in module.toplevel:
+                            module.aliases[name] = target.module + "." + name
+                elif source.split(".")[0] not in STDLIB:
+                    module.star_unread.append(source)
 
     # ---------------------------------------------------------------- discovery
 
@@ -3161,6 +3221,8 @@ class Project:
         return gate["id"]
 
     def build_graph(self):
+        self.py_packages = {".".join(name.split(".")[:size]) for name in self.py_modules
+                            for size in range(1, name.count(".") + 2)}
         self.symbols = {}
         for record in self.records:
             self.symbols.setdefault(record["symbol"], record["id"])
@@ -3179,6 +3241,8 @@ class Project:
             for call in record["calls"]:
                 targets = self.resolve_call(call, record, by_file_name, by_dir_name)
                 at = call[2] if call[0] == "py" else call[3]
+                if not targets and call[0] == "py" and call[4]:
+                    self.unfollowed(record, call[1], at)
                 for target in targets:
                     if target != record["id"]:
                         self.edges[record["id"]].add(target)
@@ -3200,11 +3264,11 @@ class Project:
 
     def resolve_call(self, call, record, by_file_name, by_dir_name):
         if call[0] == "py":
-            symbol = call[1]
-            if symbol in self.symbols:
-                return [self.symbols[symbol]]
-            if symbol + ".__init__" in self.symbols:
-                return [self.symbols[symbol + ".__init__"]]
+            for symbol in self.py_names(call[1], record):
+                if symbol in self.symbols:
+                    return [self.symbols[symbol]]
+                if symbol + ".__init__" in self.symbols:
+                    return [self.symbols[symbol + ".__init__"]]
             return []
         rel, name = call[1], call[2]
         hits = list(by_file_name.get((rel, name), []))
@@ -3219,6 +3283,31 @@ class Project:
         if not hits and record["lang"] == "go":
             hits = by_dir_name.get((rel.rpartition("/")[0], name), [])
         return hits
+
+    def py_names(self, symbol, record):
+        """The names an imported Python symbol may have here. Module names are relative to the repository root, so a
+        bare module imported by a script is found next to it (Python puts the script's folder on sys.path), and a src/
+        or lib/ layout is imported without that folder."""
+        names = [symbol]
+        head = symbol.split(".")[0]
+        if head not in self.py_packages:
+            folder = module_name(record["path"]).rpartition(".")[0]
+            names += [base + "." + symbol for base in ([folder] if folder else []) + ["src", "lib"]
+                      if base + "." + head in self.py_packages]
+        return names
+
+    def unfollowed(self, record, symbol, line):
+        """Record an imported call the graph couldn't follow: into a file that failed to parse, or into code outside
+        the repository. Errors handled in there are invisible to this audit, so the report says so."""
+        names = self.py_names(symbol, record)
+        for module, error in sorted(self.unparsed.items(), key=lambda item: -len(item[0])):
+            if any(name == module or name.startswith(module + ".") for name in names):
+                record["unfollowed"].append({"callee": symbol, "line": line, "unparsed": error})
+                return
+        root = symbol.split(".")[0]
+        if root in STDLIB or hasattr(builtins, root) or any(name.split(".")[0] in self.py_packages for name in names):
+            return  # the standard library, or project code reached through an object the graph can't type
+        record["unfollowed"].append({"callee": symbol, "line": line})
 
     def propagate(self):
         """For each function, the emissions its normal path reaches (its own, and those of what it calls outside its
@@ -3614,6 +3703,8 @@ class Project:
                                           note="re-raised or crashes: classify it where it is caught"))
                     continue
                 branches.append(result)
+        unparsed_calls, not_followed = self.unread_calls(scope)
+        branches += unparsed_calls
         branches.sort(key=lambda b: (SEVERITY_RANK[b["severity"]], TIER_RANK[b["tier"]], b["path"], b["line"]))
         tier_counts = {tier: sum(1 for b in branches if b["tier"] == tier) for tier in TIERS}
 
@@ -3682,6 +3773,7 @@ class Project:
             "not_read": ["%s (jsonnet is not evaluated)" % p for p in self.configs.jsonnet[:20]],
             "test_files_skipped": self.tests_skipped, "skipped": self.skipped[:50],
             "parse_errors": (self.parse_errors + self.configs.errors)[:50], "not_analysed": self.not_analysed(),
+            "not_followed": not_followed[:50],
         }
         result = {"tool": "telemetry_audit", "version": VERSION, "read_only": True,
                   "repository": os.path.basename(self.repo) or self.repo,
@@ -3691,6 +3783,7 @@ class Project:
                   "summary": {"branches": len(branches), "by_tier": tier_counts,
                               "by_severity": {s: sum(1 for b in branches if b["severity"] == s) for s in SEVERITY_RANK},
                               "propagated": len(propagated), "telemetry": len(telemetry),
+                              "calls_into_unparsed_files": len(unparsed_calls), "calls_not_followed": len(not_followed),
                               "alerts_read": len(self.configs.alerts),
                               "alerts_that_may_never_fire": sum(1 for a in alerts if a["can_fire"] == "doubtful"),
                               "alerts_that_notify_no_one": sum(1 for a in alerts if a["notifies"] == "none"),
@@ -3704,7 +3797,58 @@ class Project:
         result["reminder"] = REMINDER
         if len(branches) > top:
             result["summary"]["branches_not_listed"] = len(branches) - top
-        return result
+        return lead_with_scan(result, self.gaps(result))
+
+    def gaps(self, result):
+        """What this run couldn't read or follow, in a few words each, for the top of the report."""
+        summary, coverage, gaps = result["summary"], result["coverage"], []
+        if self.parse_errors:
+            gaps.append(plural(len(self.parse_errors), "code file") + " could not be parsed")
+        if self.configs.errors:
+            gaps.append(plural(len(self.configs.errors), "alert or config file") + " could not be parsed")
+        if summary["calls_into_unparsed_files"]:
+            gaps.append(plural(summary["calls_into_unparsed_files"], "call") + " into files that could not be parsed")
+        if summary["calls_not_followed"]:
+            gaps.append(plural(summary["calls_not_followed"], "call") + " into code outside the repository not followed")
+        if coverage["external_references"]:
+            gaps.append(plural(len(coverage["external_references"]), "alert or dashboard source") +
+                        " outside the repository not read")
+        if self.configs.jsonnet:
+            gaps.append(plural(len(self.configs.jsonnet), "jsonnet file") + " not evaluated")
+        read_kinds = set(CODE_LANGS) | set(CONFIG_EXTS)  # a skipped symlink to an image is no gap
+        skipped = [s for s in self.skipped if os.path.splitext(s["path"])[1].lower() in read_kinds]
+        if skipped:
+            gaps.append(plural(len(skipped), "file") + " skipped (too large, binary, unreadable or a symlink)")
+        if summary.get("branches_not_listed"):
+            gaps.append("%d more branches not listed (raise --top)" % summary["branches_not_listed"])
+        if self.limit_hit:
+            gaps.append("stopped at --max-files, so the rest of the tree was not read")
+        return gaps
+
+    def unread_calls(self, scope):
+        """Calls in scope the graph couldn't follow. One into a file that failed to parse is an Unverified branch of its
+        own, because whatever that code swallows is invisible here; calls outside the repository are listed in the
+        coverage, once per callee."""
+        branches, outside, seen = [], {}, set()
+        for rid in scope:
+            record = self.by_id[rid]
+            for item in record["unfollowed"]:
+                error = item.get("unparsed")
+                if error is None:
+                    outside.setdefault(item["callee"], loc(record["path"], item["line"], function=record["qualname"],
+                                                           callee=item["callee"]))
+                    continue
+                if (rid, item["callee"]) in seen:
+                    continue
+                seen.add((rid, item["callee"]))
+                out = loc(record["path"], item["line"], function=record["qualname"], kind="unparsed-call",
+                          tier="Unverified", severity="medium", callee=item["callee"],
+                          why="calls %s, but %s could not be parsed (line %s), so the errors it handles and the "
+                              "telemetry it emits were not checked: read it by hand" % (
+                                  item["callee"], error["path"], error.get("line") or "?"))
+                out["telemetry"], out["gates"] = [], []
+                branches.append(out)
+        return branches, sorted(outside.values(), key=lambda c: (c["path"], c["line"]))
 
     def alert_out(self, alert, scope_names, scope_keys):
         relevant = any(s["metric"] in scope_names for s in alert["selectors"]) or \
@@ -3750,6 +3894,8 @@ class Project:
 
         for b in result["branches"]:
             where = "%s:%d" % (b["path"], b["line"])
+            if b["kind"] == "unparsed-call":
+                add(1, "%s in %s %s." % (where, b["function"], b["why"]), where)
             if b["tier"] == "Silent Failure":
                 add(1 if b["severity"] == "high" else 2, "%s in %s %s. Log it at error level with an event key, count it "
                     "with an error metric, and alert on that metric (or re-raise)." % (where, b["function"], b["why"]), where)
@@ -3782,7 +3928,7 @@ class Project:
             elif b["tier"] == "Dark Path" and b["severity"] != "low":
                 add(2, "%s in %s: %s. Count it with a metric so a sudden change is visible." % (where, b["function"], b["why"]),
                     where)
-            elif b["tier"] == "Unverified":
+            elif b["tier"] == "Unverified" and b["kind"] not in UNREAD_KINDS:
                 add(3, "%s in %s: %s. Confirm in that system that a monitor watches it." % (where, b["function"], b["why"]),
                     where)
         rollout = result["rollout"]
@@ -3818,6 +3964,13 @@ class Project:
                 self.tests_skipped, " was" if self.tests_skipped == 1 else "s were", "it" if self.tests_skipped == 1 else "them"))
         if self.limit_hit:
             notes.append("Stopped at --max-files; the rest of the tree was not read.")
+        if self.parse_errors:
+            notes.append("%d Python file%s could not be parsed, so %s error handlers and telemetry were not read (%s). A "
+                         "call into one is an Unverified branch of kind unparsed-call." % (
+                             len(self.parse_errors), "" if len(self.parse_errors) == 1 else "s",
+                             "its" if len(self.parse_errors) == 1 else "their",
+                             ", ".join("%s:%s" % (e["path"], e.get("line") or "?") for e in self.parse_errors[:5])
+                             + (", ..." if len(self.parse_errors) > 5 else "")))
         return notes
 
 
@@ -3910,15 +4063,72 @@ def default_repo(paths):
 
 # ------------------------------------------------------------------------------- output
 
+def plural(count, noun):
+    return "%d %s%s" % (count, noun, "" if count == 1 else "s")
+
+
+def lead_with_scan(result, gaps):
+    """Put what the run couldn't do first, then the summary and the coverage: a reader whose tool cuts long output
+    keeps the top, so the caveats must be there, not at the end."""
+    out = {key: result[key] for key in ("tool", "version", "read_only", "repository", "scope")}
+    out["scan"] = {"complete": not gaps, "gaps": gaps}
+    out["summary"], out["coverage"] = result["summary"], result["coverage"]
+    out.update((key, value) for key, value in result.items() if key not in out)
+    return out
+
+
+def fit(result, max_kb, paths):
+    """Shorten the longest of the given lists until the JSON fits in max_kb, and say so in result["scan"]."""
+    def size():
+        return len(json.dumps(result, indent=1, ensure_ascii=False, default=str).encode("utf-8"))
+
+    trimmed = {}
+    while max_kb and size() > max_kb * 1024:
+        lists = []
+        for path in paths:
+            parent, _, key = path.rpartition(".")
+            holder = result
+            for part in filter(None, parent.split(".")):
+                holder = holder.get(part, {})
+            if isinstance(holder.get(key), list) and len(holder[key]) > 5:
+                lists.append((len(json.dumps(holder[key], indent=1, ensure_ascii=False, default=str).encode("utf-8")),
+                              path, holder, key))
+        if not lists:
+            break
+        width, path, holder, key = max(lists, key=lambda item: item[0])
+        total = trimmed.get(path, {}).get("of", len(holder[key]))
+        drop = int((size() - max_kb * 1024) * len(holder[key]) / width) + 1  # at this list's average item size
+        holder[key] = holder[key][:max(5, len(holder[key]) - drop)]
+        trimmed[path] = {"listed": len(holder[key]), "of": total}
+    if trimmed:
+        result["scan"].update(complete=False, trimmed=trimmed)
+        result["scan"]["gaps"].append("output trimmed to --max-kb %d: %s listed (pass --max-kb 0 for all of it)" % (
+            max_kb, ", ".join("%s %d of %d" % (path, t["listed"], t["of"]) for path, t in trimmed.items())))
+    return result
+
+
+def scan_line(scan, complete, section):
+    if scan["complete"]:
+        return "**Scan complete:** %s." % complete
+    return "**Scan incomplete:** %s. Read \"%s\" before relying on anything below." % ("; ".join(scan["gaps"]), section)
+
+
 def markdown(result):
     s = result["summary"]
-    lines = ["**Branches:** %d (%s) | **Alerts read:** %d (%d may never fire, %d notify no one) | **Runtime kill switch:** %s"
+    lines = [scan_line(result["scan"], "every file in scope was read and every imported call followed", "Not checked"),
+             "**Branches:** %d (%s) | **Alerts read:** %d (%d may never fire, %d notify no one) | **Runtime kill switch:** %s"
              % (s["branches"], ", ".join("%d %s" % (n, t) for t, n in s["by_tier"].items() if n) or "none",
                 s["alerts_read"], s["alerts_that_may_never_fire"], s["alerts_that_notify_no_one"],
                 "yes" if s["runtime_kill_switch"] else "no"),
              "**Alert definitions in the repository for:** %s | **Not in the repository:** %s" % (
                  ", ".join(result["coverage"]["families_with_alerts_in_repository"]) or "nothing",
-                 ", ".join(result["coverage"]["families_without_alerts_in_repository"]) or "nothing"), ""]
+                 ", ".join(result["coverage"]["families_without_alerts_in_repository"]) or "nothing")]
+    if s["calls_into_unparsed_files"] or s["calls_not_followed"]:
+        lines.append("**Not followed:** %d call%s into files that could not be parsed, %d into code outside the "
+                     "repository (see Not checked)" % (s["calls_into_unparsed_files"],
+                                                      "" if s["calls_into_unparsed_files"] == 1 else "s",
+                                                      s["calls_not_followed"]))
+    lines.append("")
     lines += ["## Branches, worst first", "| # | Tier | Severity | Where | Function | Branch | Why |",
               "| :-- | :-- | :-- | :-- | :-- | :-- | :-- |"]
     for n, b in enumerate(result["branches"], 1):
@@ -3945,8 +4155,16 @@ def markdown(result):
                                              "no down step" + (" (%s)" % ", ".join(m["destructive"][:3]) if m["destructive"] else "")))
     lines += ["", "## Draft pre-ship checklist"]
     lines += ["%d. %s" % (n, item["item"]) for n, item in enumerate(result["checklist"], 1)]
-    lines += ["", "## Not checked"] + ["- %s" % x for x in result["coverage"]["not_analysed"]]
-    lines += ["- %s:%d %s" % (x["path"], x["line"], x["what"]) for x in result["coverage"]["external_references"]]
+    coverage = result["coverage"]
+    lines += ["", "## Not checked"] + ["- %s" % x for x in coverage["not_analysed"]]
+    lines += ["- %s:%d %s" % (x["path"], x["line"], x["what"]) for x in coverage["external_references"]]
+    lines += ["- Could not parse %s:%s (%s)" % (x["path"], x.get("line") or "?", x.get("error") or "parse error")
+              for x in coverage["parse_errors"][:10]]
+    if coverage["not_followed"]:
+        lines.append("- Calls into code outside the repository were not followed; errors it swallows are invisible here: "
+                     + "; ".join("%s (%s:%d in %s)" % (x["callee"], x["path"], x["line"], x["function"])
+                                 for x in coverage["not_followed"][:15])
+                     + ("; and %d more" % (len(coverage["not_followed"]) - 15) if len(coverage["not_followed"]) > 15 else ""))
     if result["also_noticed"]:
         lines += ["", "## Also noticed"] + ["- %s:%s %s" % (x["path"], x.get("line") or "?", x["note"])
                                             for x in result["also_noticed"]]
@@ -3971,6 +4189,8 @@ def main(argv=None):
     parser.add_argument("--top", type=int, default=80, help="most branches to list (default 80)")
     parser.add_argument("--max-file-kb", type=int, default=1024)
     parser.add_argument("--max-files", type=int, default=5000)
+    parser.add_argument("--max-kb", type=int, default=128,
+                        help="trim the longest lists until the JSON fits, and say so at the top (default 128; 0: no limit)")
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -3987,6 +4207,8 @@ def main(argv=None):
         print("telemetry_audit: no function named %r in the analysed files" % str(error.args[0]), file=sys.stderr)
         return 2
     if args.format == "json":
+        result = fit(result, args.max_kb, ["telemetry", "alerts", "dashboards", "propagated", "branches",
+                                           "rollout.state_changes", "rollout.migrations"])
         print(json.dumps(result, indent=1, ensure_ascii=False))
     else:
         print(markdown(result))

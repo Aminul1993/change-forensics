@@ -6,6 +6,7 @@ configuration is shut out, so hooks, signing and aliases cannot change the resul
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -338,6 +339,54 @@ class GitTrailTest(unittest.TestCase):
         result = self.trail("a.py", line="1", detail_all=True)
         self.assertEqual(r.state(), before)
         self.assertTrue(any("uncommitted" in w for w in result["warnings"]))
+
+    def test_uncommitted_edits_are_found_without_asking_git_to_read_the_working_tree(self):
+        r = self.repo
+        r.commit("init", {"a.py": "x = 1\ny = 2\n"})
+        uncommitted = lambda: any("uncommitted" in w for w in self.trail("a.py", line="1")["warnings"])
+        self.assertFalse(uncommitted())
+        r.git("config", "core.autocrlf", "true")
+        r.write("a.py", "x = 1\r\ny = 2\r\n")  # how a core.autocrlf checkout looks: not an edit
+        self.assertFalse(uncommitted())
+        r.write("a.py", "x = 1\r\ny = 3\r\n")
+        self.assertTrue(uncommitted())
+        os.remove(os.path.join(r.path, "a.py"))
+        self.assertTrue(uncommitted())
+        self.assertNotIn("git diff", " ".join(git_trail.COMMANDS))
+
+    def test_the_repository_cannot_make_it_run_a_program(self):
+        # A repository received as an archive brings its own .git/config and .gitattributes. Each setting below runs
+        # a program when git produces a diff, reads the working tree or asks for changed files.
+        ran = os.path.join(self.tmp, "ran")
+        os.makedirs(ran)
+        helper = os.path.join(self.tmp, "mark.py")
+        Path(helper).write_text("import os, sys\nopen(os.path.join(%r, sys.argv[1]), 'w').close()\n" % ran,
+                                encoding="utf-8")
+        r = self.repo
+        r.commit("init", {".gitattributes": "*.txt diff=evil filter=evil\n", "notes.txt": "LIMIT = 1\nother\n"})
+        r.commit("raise", {"notes.txt": "LIMIT = 2\nother\n"})
+        last = r.commit("raise again", {"notes.txt": "LIMIT = 3\nother\n"})
+        r.write("notes.txt", "LIMIT = 4\nother\n")  # uncommitted, so comparing it means reading the working tree
+        command = " ".join(shlex.quote(Path(p).as_posix()) for p in (sys.executable, helper))
+        for key in ("diff.evil.textconv", "filter.evil.clean", "filter.evil.process", "core.fsmonitor"):
+            r.git("config", key, command + " " + key)
+
+        try:
+            line = self.trail("notes.txt", line="1", detail_all=True)
+            string = self.trail("notes.txt", string="LIMIT = 2")
+            regex = self.trail("notes.txt", regex=r"LIMIT\s*=\s*3")
+            self.trail(".", string="LIMIT", detail_all=True)
+            self.trail(commit=last)
+        finally:  # a program that ran may also have made git fail; report what ran first
+            self.assertEqual(sorted(os.listdir(ran)), [])
+        self.assertTrue(any("uncommitted" in w for w in line["warnings"]))
+        self.assertEqual(len(line["history"]), 3)
+        self.assertEqual(len(string["history"]), 2)
+        self.assertEqual(len(regex["history"]), 1)
+
+        # The same settings do run when git is asked the ordinary way, so the check above is not vacuous.
+        subprocess.run(["git", "-C", r.path, "log", "-p", "--", "notes.txt"], capture_output=True)
+        self.assertNotEqual(os.listdir(ran), [])
 
     def test_option_like_values_are_rejected(self):
         self.repo.commit("init", {"a.py": "x = 1\n"})
