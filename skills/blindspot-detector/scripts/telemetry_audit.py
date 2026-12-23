@@ -44,7 +44,7 @@ TIERS = ("Monitored & Alerted", "Logged Only", "Silent Failure", "Dark Path", "U
 WORST_FIRST = ("Silent Failure", "Dark Path", "Logged Only", "Unverified", "Monitored & Alerted")
 TIER_RANK = {tier: number for number, tier in enumerate(WORST_FIRST)}
 SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2, "none": 3}
-FAMILIES = ("metrics", "statsd", "logs", "errors", "traces")
+NOTIFY_RANK = {"none": 0, "unknown": 1, "notify": 2, "page": 3}  # worst first
 ERROR_KINDS = ("except", "suppress", "catch", "promise-catch", "err-check", "ignored-error", "sql-exception",
                "sql-ignore")
 PATH_KINDS = ("early-exit", "condition", "function")
@@ -54,8 +54,6 @@ EXITS = ("pass", "continue", "break", "return", "return constant", "return respo
 FALLBACK_EXITS = ("continue", "break", "return", "return constant", "return response", "return value")
 STATUSES = ("alerted", "dashboard only", "not alerted", "alert config not in repository", "unresolved",
             "debug level")
-LEVELS = {"trace": 5, "debug": 10, "info": 20, "stdout": 20, "notice": 25, "stderr": 25, "warning": 30,
-          "error": 40, "critical": 50}
 QUIET = {"trace", "debug"}
 CODE_LANGS = {".py": "python", ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "js", ".ts": "js", ".tsx": "js",
               ".mts": "js", ".cts": "js", ".go": "go", ".java": "java", ".sql": "sql"}
@@ -96,7 +94,8 @@ STDLIB = frozenset((
 
 # ------------------------------------------------------------------------------- read-only guard
 
-WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+# O_TEMPORARY (Windows) deletes the file when it is closed, so it counts as a write.
+WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | getattr(os, "O_TEMPORARY", 0)
 BLOCKED_EVENTS = {
     "os.remove", "os.rename", "os.rmdir", "os.mkdir", "os.chmod", "os.chown", "os.link", "os.symlink",
     "os.truncate", "os.utime", "os.chflags", "os.lchflags", "os.lchmod", "os.lchown", "os.removexattr",
@@ -105,7 +104,8 @@ BLOCKED_EVENTS = {
     "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.startfile", "os.fork", "os.forkpty", "os.kill",
     "os.killpg", "pty.spawn", "socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg",
     "urllib.Request", "ftplib.connect", "smtplib.connect", "http.client.connect", "webbrowser.open",
-    "ctypes.dlopen", "sqlite3.connect",
+    "ctypes.dlopen", "sqlite3.connect", "_winapi.CreateProcess", "_winapi.CreateFile", "_winapi.CreateNamedPipe",
+    "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr",
 }
 _GUARD = {"on": False}
 
@@ -133,10 +133,18 @@ def install_read_only_guard():
 
 # ------------------------------------------------------------------------------- reading and redaction
 
-def read_text(path, max_bytes):
-    """The file's text, or None with a reason. Never follows a symlink and never opens for writing."""
+def is_link(path):
+    """A symlink, or a Windows junction (mount-point reparse tag), which os.path.islink doesn't see before 3.12."""
     try:
-        if os.path.islink(path):
+        return os.path.islink(path) or getattr(os.lstat(path), "st_reparse_tag", 0) == 0xA0000003
+    except OSError:
+        return False
+
+
+def read_text(path, max_bytes):
+    """The file's text, or None with a reason. Never follows a link and never opens for writing."""
+    try:
+        if is_link(path):
             return None, "symlink (not followed)"
         if os.path.getsize(path) > max_bytes:
             return None, "larger than %d KB" % (max_bytes // 1024)
@@ -160,7 +168,7 @@ WEBHOOK_URL = re.compile(
     r"(?i)\b(https?://(?:hooks\.slack\.com|(?:[\w-]+\.)?discord(?:app)?\.com/api/webhooks|[\w-]+\.webhook\.office\.com|"
     r"outlook\.office(?:365)?\.com/webhook|events\.pagerduty\.com/integration|chat\.googleapis\.com/v1/spaces))"
     r"/[^\s\"'<>]+")
-URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@\"']+(?::[^/\s@\"']*)?@")
+URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,30}://)[^/\s:@\"']*(?::[^/\s@\"']*)?@")  # redis://:pw@ too
 TOKEN_PARAM = re.compile(r"(?i)([?&](?:token|access_token|api_key|apikey|key|sig|signature|secret|auth|code|"
                          r"routing_key)=)[^&\s#\"']+")
 IDENTIFIER_LIKE = re.compile(r"[a-z][a-z0-9]*(?:[_.:-][a-z0-9]+)+|[a-z]+")
@@ -184,7 +192,7 @@ def redact(text):
 def strong_secret(value):
     """A value that is a credential whatever its key is called."""
     text = "" if value is None else str(value)
-    password_url = re.search(r"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@\"']+:[^/\s@\"']+@", text)
+    password_url = re.search(r"(?i)\b[a-z][a-z0-9+.-]{0,30}://[^/\s:@\"']*:[^/\s@\"']+@", text)
     return bool(SECRET_VALUE.search(text) or WEBHOOK_URL.search(text) or password_url)
 
 
@@ -206,7 +214,8 @@ def clip(text, width=100):
 
 
 def safe(text, width=100):
-    return clip(redact(text), width)
+    text = redact(text)
+    return "[withheld: text addressed to AI agents]" if addressed_lines(text) else clip(text, width)
 
 
 def loc(path, line, **extra):
@@ -377,6 +386,8 @@ def _flow(text, line):
         if pos[0] >= len(text):
             raise ParseError("unexpected end of a flow collection", line)
         char = text[pos[0]]
+        if char == "*":
+            raise ParseError("YAML alias inside a flow collection is not supported", line)
         if char == "[":
             return sequence()
         if char == "{":
@@ -437,11 +448,30 @@ def _flow(text, line):
     return result
 
 
+YAML_ALIAS = re.compile(r"\*([^\s\[\]{},]+)")
+
+
+def _merged(result):
+    """Apply YAML merge keys (`<<: *base` or `<<: [*a, *b]`): keys the mapping sets itself win."""
+    sources, line = result.pop("<<", None), result.lines.pop("<<", None)
+    for source in sources if isinstance(sources, list) else [sources]:
+        for key, value in source.items() if isinstance(source, dict) else ():
+            if key not in result:
+                result[key], result.lines[key] = value, line
+    return result
+
+
 class _YamlParser:
     def __init__(self, lines, first_line):
         self.raw = lines
         self.first = first_line
         self.index = 0
+        self.anchors = {}
+
+    def alias(self, name, index):
+        if name not in self.anchors:
+            raise ParseError("unknown YAML alias *%s" % name, self.number(index))
+        return self.anchors[name]
 
     def number(self, index):
         return self.first + index
@@ -484,12 +514,12 @@ class _YamlParser:
         while True:
             head = self.peek()
             if head is None or head[1] < indent:
-                return result
+                return _merged(result)
             index, current, content = head
             if current > indent:
                 raise ParseError("unexpected indentation", self.number(index))
             if content == "-" or content.startswith(("- ", "-\t")):
-                return result
+                return _merged(result)
             pair = _split_key(content)
             if pair is None:
                 raise ParseError("expected 'key: value'", self.number(index))
@@ -525,11 +555,21 @@ class _YamlParser:
             result.lines.append(self.number(index))
 
     def value(self, rest, parent_indent, index):
-        rest = rest.strip()
-        while rest[:1] in ("&", "!") and " " in rest:
-            rest = rest.split(None, 1)[1].strip()
-        if rest[:1] in ("&", "!"):
-            rest = ""
+        rest, anchor = rest.strip(), None
+        while rest[:1] in ("&", "!"):
+            token, _, rest = rest.partition(" ")
+            anchor, rest = token[1:] if token[0] == "&" else anchor, rest.strip()
+        result = self.node(rest, parent_indent, index)
+        if anchor:
+            self.anchors[anchor] = result
+        return result
+
+    def node(self, rest, parent_indent, index):
+        alias = YAML_ALIAS.fullmatch(rest)
+        if alias:
+            return self.alias(alias.group(1), index)
+        if re.fullmatch(r"\[\s*%s(?:\s*,\s*%s)*\s*\]" % ((YAML_ALIAS.pattern,) * 2), rest):  # `<<: [*a, *b]`
+            return [self.alias(name.strip()[1:], index) for name in rest[1:-1].split(",")]
         if rest == "":
             head = self.peek()
             if head is not None and (head[1] > parent_indent or (
@@ -710,6 +750,32 @@ def match_close(text, start, limit=None):
     return end - 1
 
 
+def return_value(rest):
+    """What a return statement returns (masked text): up to `;`, the block's closing brace or the end of the line
+    (unless the line ends with `,` or `.`), with brackets kept balanced."""
+    depth = 0
+    for i, ch in enumerate(rest):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return rest[:i]
+        elif depth == 0 and (ch == ";" or ch == "\n" and not rest[:i].rstrip().endswith((",", "."))):
+            return rest[:i]
+    return rest
+
+
+def last_item(value):
+    """The last top-level item of a comma-separated list."""
+    depth, start = 0, 0
+    for i, ch in enumerate(value):
+        depth += (ch in "([{") - (ch in ")]}")
+        if ch == "," and depth == 0:
+            start = i + 1
+    return value[start:].strip()
+
+
 class LineIndex:
     def __init__(self, text):
         self.starts = [0] + [m.end() for m in re.finditer(r"\n", text)]
@@ -865,7 +931,7 @@ def promql_selectors(expr):
 
     def selector(m):
         name = m.group(1)
-        matchers = [(label, op, value.replace('\\"', '"')) for label, op, value in MATCHER.findall(m.group(2))]
+        matchers = [(label, op, re.sub(r"\\(.)", r"\1", value)) for label, op, value in MATCHER.findall(m.group(2))]
         if not name:
             names = [value for label, op, value in matchers if label == "__name__" and op == "="]
             name = names[0] if names else None
@@ -922,6 +988,9 @@ def datadog_window(query):
 def normalize_metric(name):
     text = re.sub(r"[.\-/]", "_", str(name).lower())
     return text[:-6] if text.endswith("_total") else text
+
+
+EXACT_NAMES = ("prometheus_client", "prom-client", "go-prometheus")  # series names are exact: no normalized match
 
 
 TARGET_LABELS = {"job", "instance", "namespace", "pod", "service", "container", "env", "environment", "cluster",
@@ -1711,7 +1780,7 @@ JS_IMPORT = re.compile(r"(?<![\w$.])import\s*(?:type\s+)?\{([^}]*)\}\s*from\s*(?
 SQL_FUNC = re.compile(r"(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\s+([\w.\"]+)")
 SQL_HANDLER = re.compile(r"(?i)\bWHEN\s+([\w\s,.]+?)\s+THEN\b")
 SQL_EXCEPTION = re.compile(r"(?i)\bEXCEPTION\s+(?=WHEN\b)")
-SQL_END = re.compile(r"(?i)\bEND\b")
+SQL_END = re.compile(r"(?i)\bEND\b(?!\s+(?:IF|LOOP|CASE)\b)")  # END IF inside a handler doesn't end the block
 SQL_RAISE = re.compile(r"(?i)\bRAISE\b(?!\s+(?:NOTICE|DEBUG|LOG|INFO|WARNING)\b)|\bTHROW\b|\bRAISERROR\b")
 SQL_RAISE_LOG = re.compile(r"(?i)\bRAISE\s+(NOTICE|DEBUG|LOG|INFO|WARNING)\b|\bPRINT\b")
 SQL_IGNORE = re.compile(r"(?is)\bON\s+CONFLICT\b[^;]*?\bDO\s+NOTHING\b|\bINSERT\s+IGNORE\b")
@@ -1731,6 +1800,11 @@ class PatternFile:
         self.records, self.notes, self.migration = [], [], None
         self.functions = self.find_functions()
         self.module_record = None
+        self.loops = []  # (keyword, opening brace, closing brace) of every for/while/do block, found once
+        for m in re.finditer(r"(?<![\w$.])(?:for|while|do)\b", self.masked) if lang != "sql" else ():
+            brace = self.masked.find("{", m.end())
+            if brace >= 0:
+                self.loops.append((m.start(), brace, match_close(self.masked, brace)))
 
     # ---------------------------------------------------------------- helpers
 
@@ -2156,22 +2230,22 @@ class PatternFile:
         last = exits[-1]
         word = last.group(1)
         if word == "throw":
-            return "re-raise" if len(exits) == 1 or exits[0].group(1) == "throw" else "re-raise on some paths"
+            # `if (x) throw e;` has no braces, so it sits at depth 0 but only runs on some paths
+            conditional = re.search(r"(?<![\w$.])(?:if\s*\(|else\b)", re.split(r"[;{}]", body[:last.start()])[-1])
+            return "re-raise" if (len(exits) == 1 or exits[0].group(1) == "throw") and not conditional \
+                else "re-raise on some paths"
         throws_somewhere = any(e.group(1) == "throw" for e in exits)
         if word in ("continue", "break"):
             return "re-raise on some paths" if throws_somewhere else word
-        rest = body[last.end():]
-        stop = re.search(r"[;\n}]", rest)
-        value = rest[:stop.start()] if stop else rest
-        if stop and stop.group(0) == "\n" and value.strip() and value.rstrip().endswith((",", "(", ".")):
-            value = rest[:match_close(self.masked, a + last.end() + rest.find("("))] if "(" in rest else rest
-        if self.lang == "go" and err_var and re.search(r"(?<![\w.])%s(?![\w])|Errorf\s*\(|errors\s*\.\s*(?:New|Wrap)" %
-                                                     re.escape(err_var), value):
-            return "re-raise"
+        value = return_value(body[last.end():])
         if throws_somewhere:
             return "re-raise on some paths"
         if RESPONSE_TEXT.search(self.masked[a + last.start():b]):
             return "return response"
+        returned_error = last_item(value)  # Go: `return x, err` passes it on; `return fmt.Sprint(err), nil` doesn't
+        if self.lang == "go" and err_var and returned_error != "nil" and re.search(
+                r"(?<![\w.])%s(?![\w])|Errorf\s*\(|errors\s*\.\s*(?:New|Wrap)" % re.escape(err_var), returned_error):
+            return "re-raise"
         if not value.strip():
             return "return"
         text_value = self.text[a + last.end():a + last.end() + len(value)]
@@ -2209,12 +2283,7 @@ class PatternFile:
     def in_loop(self, position):
         function = self.owner(position)
         start = function["start"] if function else 0
-        for m in re.finditer(r"(?<![\w$.])(for|while|do)\b", self.masked[start:position]):
-            a = start + m.end()
-            brace = self.masked.find("{", a, position + 1)
-            if brace >= 0 and match_close(self.masked, brace) >= position:
-                return True
-        return False
+        return any(start <= at < position and brace <= position <= close for at, brace, close in self.loops)
 
     def handler_branch(self, kind, start, a, b, catches, broad, err_var=None):
         exit_ = self.block_exit(a, b, err_var)
@@ -2373,8 +2442,9 @@ class PatternFile:
                     body_a = clause.end()
                     body_b = clauses[n + 1].start() if n + 1 < len(clauses) else end
                     body = segment[body_a:body_b]
-                    if SQL_RAISE.search(body):
-                        exit_ = "re-raise"
+                    if SQL_RAISE.search(body):  # a RAISE inside IF ... END IF re-raises only on some paths
+                        top = re.sub(r"(?is)\bIF\b.*?\bEND\s+IF\b", " ", body)
+                        exit_ = "re-raise" if SQL_RAISE.search(top) else "re-raise on some paths"
                     elif re.search(r"(?i)\bRETURN\s+(?:NULL|0|FALSE|TRUE|-?\d+(?:\.\d+)?|''|\(\s*\))\s*;", body):
                         exit_ = "return constant"
                     elif re.search(r"(?i)\bRETURN\b", body):
@@ -2651,7 +2721,7 @@ class Configs:
                     metric = stat.get("Metric") if isinstance(stat, dict) else None
                     if isinstance(metric, dict) and metric.get("MetricName"):
                         metrics.append(metric["MetricName"])
-                actions = props.get("AlarmActions") or []
+                actions = props.get("AlarmActions") if str(props.get("ActionsEnabled")).lower() != "false" else None
                 period = seconds(props.get("Period")) or 60
                 periods = props.get("EvaluationPeriods") or 1
                 self.add_alert("cloudwatch", rel, line, str(props.get("AlarmName") or name), {"metrics"},
@@ -2672,7 +2742,7 @@ class Configs:
     def json_file(self, rel, text):
         try:
             data = json.loads(text)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             self.errors.append(loc(rel, None, error=clip(str(error), 120)))
             return
         for obj in (data if isinstance(data, list) else [data]):
@@ -2682,8 +2752,11 @@ class Configs:
             if isinstance(dash.get("panels"), list) or isinstance(dash.get("rows"), list):
                 self.grafana_dashboard(rel, text, dash)
             elif isinstance(obj.get("query"), str) and "alert" in str(obj.get("type", "")):
-                self.datadog_monitor(rel, line_of(text, obj.get("name")) or 1, obj.get("name"), obj["query"],
-                                     str(obj.get("type")), str(obj.get("message") or ""))
+                monitor = self.datadog_monitor(rel, line_of(text, obj.get("name")) or 1, obj.get("name"), obj["query"],
+                                               str(obj.get("type")), str(obj.get("message") or ""))
+                options = obj.get("options") if isinstance(obj.get("options"), dict) else {}
+                if monitor and isinstance(options.get("silenced"), dict) and "*" in options["silenced"]:
+                    monitor["paused"] = True  # muted for every scope
             elif isinstance(obj.get("widgets"), list):
                 self.datadog_dashboard(rel, text, obj)
             self.credential_notes_json(rel, text, obj, 0)
@@ -2828,7 +2901,8 @@ class Configs:
                     periods = int(attr(block, "evaluation_periods", "1"))
                 except ValueError:
                     periods = 1
-                has_actions = bool(re.search(r"[\w\"]", actions.strip("[] \n")))
+                has_actions = bool(re.search(r"[\w\"]", actions.strip("[] \n"))) and \
+                    attr(block, "actions_enabled", "true").strip().lower() != "false"
                 alarm = self.add_alert("cloudwatch", rel, block["line"], attr(block, "alarm_name", rname), {"metrics"},
                                        selectors=[{"metric": m, "matchers": [], "absent": False} for m in metrics],
                                        namespace=attr(block, "namespace"), notifies="notify" if has_actions else "none",
@@ -2914,28 +2988,26 @@ class Configs:
         return out or [selector]
 
     def route(self):
-        if not self.alertmanagers:
-            return
-        manager = self.alertmanagers[0]
+        """Route each Prometheus and Loki alert through every Alertmanager config read. Which one is live isn't
+        known here, so the worst result is kept: fewest people told, then the slowest."""
         for alert in self.alerts:
             if alert["source"] not in ("prometheus", "loki"):
                 continue
             labels = dict(alert["labels"])
             labels["alertname"] = alert["name"]
-            settings = route_for(manager["route"], labels, {"group_wait": "30s", "receiver": None}, 0)
-            receivers = []
-            for item in settings:
-                receiver = manager["receivers"].get(str(item.get("receiver")))
-                receivers.append({"name": safe(item.get("receiver"), 60), "notifies": receiver["notifies"] if receiver
-                                  else "unknown", "integrations": receiver["integrations"] if receiver else [],
-                                  "group_wait": seconds(item.get("group_wait"))})
-            alert["receivers"] = receivers
-            kinds = [r["notifies"] for r in receivers]
-            alert["notifies"] = "page" if "page" in kinds else "notify" if "notify" in kinds else \
-                "unknown" if "unknown" in kinds else "none"
-            waits = [r["group_wait"] for r in receivers if r["group_wait"] is not None]
-            alert["group_wait"] = min(waits) if waits else 30.0
-            alert["routing"] = manager["path"]
+            results = []
+            for manager in self.alertmanagers:
+                receivers = []
+                for item in route_for(manager["route"], labels, {"group_wait": "30s", "receiver": None}, 0):
+                    receiver = manager["receivers"].get(str(item.get("receiver")))
+                    receivers.append({"name": safe(item.get("receiver"), 60), "notifies": receiver["notifies"] if
+                                      receiver else "unknown", "integrations": receiver["integrations"] if receiver
+                                      else [], "group_wait": seconds(item.get("group_wait"))})
+                waits = [r["group_wait"] for r in receivers if r["group_wait"] is not None]
+                results.append({"receivers": receivers, "routing": manager["path"], "group_wait": min(waits) if waits
+                                else 30.0, "notifies": max((r["notifies"] for r in receivers), key=NOTIFY_RANK.get)})
+            if results:
+                alert.update(min(results, key=lambda r: (NOTIFY_RANK[r["notifies"]], -r["group_wait"])))
 
 
 def route_matches(route, labels):
@@ -2954,7 +3026,8 @@ def route_matches(route, labels):
     for entry in matchers:
         for part in re.findall(r"[\w.]+\s*(?:=~|!~|!=|=)\s*(?:\"(?:[^\"\\]|\\.)*\"|[^,}\s]+)", str(entry)):
             m = re.match(r"([\w.]+)\s*(=~|!~|!=|=)\s*(?:\"((?:[^\"\\]|\\.)*)\"|(\S+))", part)
-            label, op, value = m.group(1), m.group(2), m.group(3) if m.group(3) is not None else m.group(4)
+            label, op = m.group(1), m.group(2)
+            value = re.sub(r"\\(.)", r"\1", m.group(3)) if m.group(3) is not None else m.group(4)
             actual = labels.get(label, "")
             try:
                 ok = {"=": actual == value, "!=": actual != value, "=~": bool(re.fullmatch(value, actual)),
@@ -3143,14 +3216,22 @@ class Project:
                 return
             found.append((rel, full, kind, lang))
 
-        for folder, dirs, names in os.walk(self.repo, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.endswith(".egg-info")
-                             and not os.path.islink(os.path.join(folder, d)))
+        def skip(full, reason, folder=False):
+            self.skipped.append({"path": os.path.relpath(full, self.repo).replace(os.sep, "/") + ("/" if folder else ""),
+                                 "reason": reason})
+
+        def unreadable(error):
+            skip(error.filename or self.repo, "unreadable folder (%s)" % error.__class__.__name__, True)
+
+        for folder, dirs, names in os.walk(self.repo, onerror=unreadable, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.endswith(".egg-info"))
+            for d in [d for d in dirs if is_link(os.path.join(folder, d))]:
+                dirs.remove(d)
+                skip(os.path.join(folder, d), "link to a folder (not followed)", True)
             for name in sorted(names):
                 full = os.path.join(folder, name)
-                if os.path.islink(full):
-                    self.skipped.append({"path": os.path.relpath(full, self.repo).replace(os.sep, "/"),
-                                         "reason": "symlink (not followed)"})
+                if is_link(full):
+                    skip(full, "symlink (not followed)")
                     continue
                 consider(full)
         return found
@@ -3356,7 +3437,8 @@ class Project:
                 item["exposed_as"] = sorted(names)
                 for name in names:
                     self.exposed[name].append(item["id"])
-                    self.normalized[normalize_metric(name)].append(item["id"])
+                    if item.get("lib") not in EXACT_NAMES:
+                        self.normalized[normalize_metric(name)].append(item["id"])
         self.all_exposed = sorted(self.exposed)
 
     def check_alerts(self):
@@ -3376,7 +3458,7 @@ class Project:
                 alert["can_fire"] = "doubtful"
             elif alert["selectors"] and not alert["orphans"] and not all(s.get("from_log_filter") for s in alert["selectors"]):
                 alert["can_fire"] = "yes"
-            elif alert.get("log_text") and any(key_in_text(k, alert["log_text"]) for k in log_keys):
+            elif alert.get("log_text") and any(key_in_text(k, positive_text(alert["log_text"])) for k in log_keys):
                 alert["can_fire"] = "yes"
             else:
                 alert["can_fire"] = "unknown"
@@ -3419,7 +3501,7 @@ class Project:
             for name in sorted(names):
                 for kind, watcher, selector in self.watch_exact.get(name, ()):
                     candidates.append((kind, watcher, selector, "exact"))
-            for name in sorted({normalize_metric(n) for n in names}):
+            for name in sorted({normalize_metric(n) for n in names if item.get("lib") not in EXACT_NAMES}):
                 for kind, watcher, selector in self.watch_normalized.get(name, ()):
                     candidates.append((kind, watcher, selector, "normalized"))
             for kind, watcher, selector, how in candidates:
@@ -3434,7 +3516,7 @@ class Project:
         if item["kind"] == "log" and (item.get("key") or item.get("text")):
             for kind, watcher in self.log_watchers:
                 bucket = buckets[kind]
-                text = watcher.get("log_text")
+                text = positive_text(watcher.get("log_text"))
                 if text and ((item.get("key") and key_in_text(item["key"], text)) or
                              (item.get("text") and len(item["text"]) >= 12 and item["text"].lower() in text.lower())):
                     bucket.append((watcher, {"how": "log text", "selector": None, "labels_ok": True}))
@@ -3466,7 +3548,7 @@ class Project:
             receiver = ", ".join(r["name"] for r in alert["receivers"] if isinstance(r, dict)) or "no notification target"
             reasons.append("it routes to %s, which notifies no one" % receiver)
         if entry["selector"] and entry["selector"].get("absent"):
-            reasons = [r for r in reasons if "label" not in r]
+            reasons.append("it uses absent(), which fires only when the series is missing, not when this code emits it")
         covers = not reasons
         match = loc(alert["path"], alert["line"], alert=alert["name"], source=alert["source"], how=entry["how"],
                     via_recording=entry.get("via_recording"), covers=covers,
@@ -3520,9 +3602,12 @@ class Project:
                 gate["note"] = "read once at import%s; changing it needs a restart or redeploy" % (
                     " from %s" % gate["env"] if gate.get("env") else "")
             if gate["key"] and gate["key"] != "(computed)":
-                pattern = re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(gate.get("env") or gate["key"]))
+                needle = gate.get("env") or gate["key"]
+                pattern = re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(needle))
                 declared = []
                 for rel, text in texts.items():
+                    if needle not in text:  # a plain substring check first: the regex is ~100x slower
+                        continue
                     for m in pattern.finditer(text):
                         declared.append("%s:%d" % (rel, text.count("\n", 0, m.start()) + 1))
                         break
@@ -3769,7 +3854,7 @@ class Project:
             "families_without_alerts_in_repository": sorted(
                 {e["family"] for rid in scope for e in self.by_id[rid]["emissions"]} - families),
             "external_references": self.configs.external[:30],
-            "routing": self.configs.alertmanagers[0]["path"] if self.configs.alertmanagers else None,
+            "routing": ", ".join(m["path"] for m in self.configs.alertmanagers) or None,
             "not_read": ["%s (jsonnet is not evaluated)" % p for p in self.configs.jsonnet[:20]],
             "test_files_skipped": self.tests_skipped, "skipped": self.skipped[:50],
             "parse_errors": (self.parse_errors + self.configs.errors)[:50], "not_analysed": self.not_analysed(),
@@ -3815,10 +3900,14 @@ class Project:
                         " outside the repository not read")
         if self.configs.jsonnet:
             gaps.append(plural(len(self.configs.jsonnet), "jsonnet file") + " not evaluated")
-        read_kinds = set(CODE_LANGS) | set(CONFIG_EXTS)  # a skipped symlink to an image is no gap
-        skipped = [s for s in self.skipped if os.path.splitext(s["path"])[1].lower() in read_kinds]
+        if len(self.configs.alertmanagers) > 1:
+            gaps.append("%d Alertmanager configs (%s): which one is live is unknown, so each alert keeps its worst route"
+                        % (len(self.configs.alertmanagers), coverage["routing"]))
+        read_kinds = set(CODE_LANGS) | set(CONFIG_EXTS)  # a skipped symlink to an image is no gap; a folder is
+        skipped = [s for s in self.skipped if s["path"].endswith("/") or os.path.splitext(s["path"])[1].lower() in read_kinds]
         if skipped:
-            gaps.append(plural(len(skipped), "file") + " skipped (too large, binary, unreadable or a symlink)")
+            gaps.append(plural(len(skipped), "path") + " skipped (too large, binary, unreadable, or a link to a file or "
+                                                       "folder)")
         if summary.get("branches_not_listed"):
             gaps.append("%d more branches not listed (raise --top)" % summary["branches_not_listed"])
         if self.limit_hit:
@@ -3985,6 +4074,16 @@ def in_spans(at, spans):
 
 def key_in_text(key, text):
     return bool(key and text and re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(key), text))
+
+
+# Filters that exclude lines: LogQL `!= "x"` and `!~ "x"`, Datadog and CloudWatch `NOT x` and `-x`.
+NEGATIVE_FILTER = re.compile(r"!(?:=|~)\s*(?:\"(?:[^\"\\]|\\.)*\"|`[^`]*`)|(?:\bNOT\s+|(?<![\w@:.\-])-)"
+                             r"(?:\"(?:[^\"\\]|\\.)*\"|\([^()]*\)|[^\s()]+)")
+
+
+def positive_text(text):
+    """A log query without the parts that exclude lines, so a key it filters out doesn't count as watched."""
+    return NEGATIVE_FILTER.sub(" ", text or "")
 
 
 def dedupe(items, *keys):

@@ -106,15 +106,20 @@ def find_cycles(edges):
     return sorted(cycles)
 
 
-def count_downstream(start, children, same_cycle=frozenset()):
-    """How many nodes depend on start, directly or not, leaving out its own cycle."""
-    seen, queue = {start} | set(same_cycle), deque([start])
+def count_downstream(start, children, same_cycle=frozenset(), target=None):
+    """How many nodes depend on start, directly or not, leaving out its own cycle.
+
+    Whatever depends on another member of the cycle depends on start too, so the walk starts from every
+    member. It never starts from the target: the target's other consumers don't depend on start.
+    """
+    group = {start} | set(same_cycle)
+    seen, queue = set(group), deque(group - {target})
     while queue:
         for child in children.get(queue.popleft(), ()):
             if child not in seen:
                 seen.add(child)
                 queue.append(child)
-    return len(seen) - 1 - len(set(same_cycle) - {start})
+    return len(seen) - len(group)
 
 
 def check(data):
@@ -238,7 +243,8 @@ def analyse(data):
             "id": node["id"], "ring": node["ring"], "kind": node.get("kind", ""),
             "owner": node.get("owner") or "unknown", "status": status,
             "confidence": CONFIDENCE[status], "hops": len(path) - 1, "path": path,
-            "downstream": count_downstream(node["id"], children, cycle_of.get(node["id"], frozenset())), "risk": None,
+            "downstream": count_downstream(node["id"], children, cycle_of.get(node["id"], frozenset()), target),
+            "risk": None,
         }
 
     findings = []

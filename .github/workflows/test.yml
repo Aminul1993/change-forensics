@@ -144,6 +144,16 @@ jobs:
           test -d .claude/skills/decision-archaeologist/evals
           cmp "$GITHUB_WORKSPACE/skills/blast-radius-checker/SKILL.md" .cursor/skills/blast-radius-checker/SKILL.md
 
+          # A rename that fails during update (antivirus on Windows) keeps the old copy, untouched.
+          fail_rename="data:text/javascript,import fs from 'node:fs'; const rename = fs.renameSync; fs.renameSync = (a, b) => { if (String(a).includes('.tmp-')) throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); return rename(a, b); };"
+          echo "# local edit" >> .cursor/skills/seam-finder/SKILL.md
+          if node --import "$fail_rename" "$cli" update --scope=project --providers=cursor --skills=seam-finder; then
+            echo "::error::update should fail when the rename fails"; exit 1
+          fi
+          tail -n 1 .cursor/skills/seam-finder/SKILL.md | grep -q "local edit"
+          test -f .cursor/skills/seam-finder/scripts/seam_map.py
+          node "$cli" update --scope=project --providers=cursor --skills=seam-finder
+
           # A broken SKILL.md makes doctor fail.
           sed -i.bak '2s/.*/name: wrong-name/' .gemini/skills/decision-archaeologist/SKILL.md
           if node "$cli" doctor; then echo "::error::doctor passed a broken SKILL.md"; exit 1; fi

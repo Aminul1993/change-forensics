@@ -226,23 +226,37 @@ function removePath(p) {
   else fs.rmSync(p, { recursive: true, force: true });
 }
 
-// Copies into a staging folder first, so a failed copy never leaves a half-written skill behind.
+// Copies into a staging folder first and moves the old copy aside until the new one is in place, so a
+// failed copy (on Windows, antivirus often blocks a rename for a moment) leaves the old copy as it was.
 function copySkill(name, destRoot, includeEvals) {
   const src = path.join(SOURCE, name);
   const dest = path.join(destRoot, name);
   const staging = path.join(destRoot, `.${name}.tmp-${process.pid}`);
+  const old = path.join(destRoot, `.${name}.old-${process.pid}`);
+  const exists = (p) => !!fs.lstatSync(p, { throwIfNoEntry: false });
   const files = skillFiles(src, includeEvals);
   removePath(staging);
+  removePath(old);
   try {
     for (const rel of files) {
       fs.mkdirSync(path.dirname(path.join(staging, rel)), { recursive: true });
       fs.copyFileSync(path.join(src, rel), path.join(staging, rel));
     }
-    removePath(dest);
-    fs.renameSync(staging, dest);
+    if (exists(dest)) fs.renameSync(dest, old);
+    try {
+      fs.renameSync(staging, dest);
+    } catch (err) {
+      if (exists(old)) fs.renameSync(old, dest);
+      throw err;
+    }
   } catch (err) {
     removePath(staging);
     throw err;
+  }
+  try {
+    removePath(old);
+  } catch (err) {
+    console.log(`  ${TAG.warn} could not remove the old copy ${shown(old)} (${err.code || err.message}); delete it by hand`);
   }
   return files.length;
 }

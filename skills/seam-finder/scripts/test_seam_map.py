@@ -17,6 +17,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -824,6 +825,12 @@ class Safety(TreeTest):
         self.assertTrue(sm.looks_secret("GATEWAY_API_KEY", "abcd1234"))
         self.assertFalse(sm.looks_secret("TIMEOUT", "30"))
 
+    def test_redaction_catches_an_empty_user_and_stays_fast_on_long_words(self):
+        self.assertEqual(sm.redact("redis://:pw@cache:6379"), "redis://[redacted]@cache:6379")
+        started = time.time()
+        sm.redact("a.b" * 30000)  # every letter could start a scheme: was ~11 s
+        self.assertLess(time.time() - started, 2)
+
     def test_literals_never_reach_the_output(self):
         project = self.project({"conf.py": '''
             import os, requests
@@ -858,7 +865,11 @@ class Safety(TreeTest):
             for action in (lambda: open(sys.argv[2], "w"), lambda: os.open(sys.argv[2], os.O_CREAT | os.O_WRONLY),
                            lambda: os.remove(sys.argv[2]), lambda: os.mkdir(sys.argv[2] + ".d"),
                            lambda: subprocess.run(["git", "--version"]), lambda: os.system("echo hi"),
-                           lambda: socket.create_connection(("127.0.0.1", 9), timeout=1)):
+                           lambda: socket.create_connection(("127.0.0.1", 9), timeout=1),
+                           lambda: socket.getaddrinfo("localhost", 80),
+                           lambda: os.open(sys.argv[2], os.O_RDONLY | getattr(os, "O_TEMPORARY", os.O_WRONLY)),
+                           lambda: __import__("_winapi").CreateFile(sys.argv[2], 0x40000000, 0, 0, 2, 0, 0)
+                           if os.name == "nt" else open(sys.argv[2], "a")):
                 try:
                     action()
                     results.append("allowed")
@@ -872,7 +883,7 @@ class Safety(TreeTest):
             ''')
         done = subprocess.run([sys.executable, "-c", code, str(HERE), str(target)], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.strip(), str(["refused"] * 7 + [10]))
+        self.assertEqual(done.stdout.strip(), str(["refused"] * 10 + [10]))
         self.assertFalse(target.exists())
 
     def test_command_line_run_changes_nothing_and_imports_nothing(self):
@@ -933,6 +944,314 @@ class CommandLine(TreeTest):
         self.assertEqual(self.run_cli(os.path.join(root, "missing"))[0], 2)
         one_file = json.loads(self.run_cli(os.path.join(root, "shop", "pricing.py"))[1])
         self.assertEqual([e["name"] for e in one_file["entry_points"]], ["discount"])
+
+
+# ------------------------------------------------------------------------------------------ audit regressions
+
+class Regressions(TreeTest):
+    """Each test failed before its fix: wrong results, crashes or leaks found in an audit."""
+
+    def unresolved(self, record):
+        return self.sites(record, category="unresolved")
+
+    @staticmethod
+    def named(project, name):
+        return [r for r in project.records if r["qualname"] == name]
+
+    def categories(self, project, name):
+        record = self.fn(project, name)
+        return {s["category"] for s in record["effects"]} | set(record["transitive"])
+
+    def test_functions_that_share_a_name_are_all_analysed(self):
+        root = self.tree({"m.py": '''
+            class C:
+                @property
+                def value(self):
+                    return self._v
+                @value.setter
+                def value(self, v):
+                    print(v)
+            ''', "Sender.java": '''
+            public class Sender {
+                public void send(String s) {
+                    System.out.println(s);
+                }
+                public void send(int x) {
+                    send(String.valueOf(x));
+                }
+            }
+            ''', "box.js": "class Box {\n  get value() { return this._v; }\n  set value(v) { console.log(v); }\n}\n"})
+        for paths in ([root], [root, os.path.join(root, "m.py")]):  # overlapping paths: each file read once
+            project = sm.Project(paths)
+            for name in ("C.value", "Sender.send", "Box.value"):
+                self.assertEqual(len(self.named(project, name)), 2, (paths, name))
+            self.assertEqual(len({r["id"] for r in project.records}), len(project.records))
+        self.assertEqual(sorted(r["isolation"] for r in self.named(project, "C.value")), ["Preprocessing Seam", "pure"])
+        by_int = [r for r in self.named(project, "Sender.send") if not r["effects"]][0]
+        self.assertIn("output", by_int["transitive"])  # a call by name reaches every overload
+
+    def test_methods_inherited_from_unread_classes_are_unresolved(self):
+        project = self.project({"models.py": '''
+            from django.db import models
+            from sqlalchemy.orm import Session
+
+            class Base:
+                def save(self):
+                    open("x", "w").write("1")
+                def label(self):
+                    return "b"
+
+            class Order(models.Model):
+                def mark_paid(self):
+                    self.status = "paid"
+                    self.save()
+                def remove(self):
+                    super().delete()
+
+            class Repo(Session):
+                def purge(self):
+                    self.execute("DELETE FROM t")
+
+            class Child(Base):
+                def save(self):
+                    super().save()
+                def name(self):
+                    return self.label()
+            '''})
+        for name in ("Order.mark_paid", "Order.remove", "Repo.purge"):
+            self.assertEqual(len(self.unresolved(self.fn(project, name))), 1, name)
+        self.assertIn("inherited from a class outside", self.unresolved(self.fn(project, "Repo.purge"))[0]["unresolved"])
+        self.assertEqual(self.categories(project, "Child.save"), {"filesystem"})  # super() into an analysed base
+        self.assertEqual(self.fn(project, "Child.name")["isolation"], "pure")
+
+    def test_fields_set_outside_a_plain_init_assignment_are_followed(self):
+        project = self.project({"repo.py": '''
+            from dataclasses import dataclass
+
+            class Db:
+                def execute(self, sql):
+                    open("db", "a").write(sql)
+
+            class Annotated:
+                def __init__(self, conn):
+                    self.conn: Db = conn
+                def delete(self):
+                    self.conn.execute("DELETE")
+
+            class Later:
+                def connect(self):
+                    self.conn = Db()
+                def delete(self):
+                    self.conn.execute("DELETE")
+
+            @dataclass
+            class Fields:
+                conn: Db
+                def delete(self):
+                    self.conn.execute("DELETE")
+
+            class Unknown:
+                def delete(self):
+                    self.store.purge()
+                def size(self):
+                    return self.items.count(1)
+            '''})
+        self.assertEqual(self.fn(project, "Annotated.delete")["isolation"], "Clean Seam")
+        self.assertEqual(self.fn(project, "Fields.delete")["isolation"], "Clean Seam")
+        self.assertIn("filesystem", self.categories(project, "Later.delete"))
+        self.assertNotEqual(self.fn(project, "Unknown.delete")["isolation"], "pure")  # a store, by its name
+        self.assertEqual(self.fn(project, "Unknown.size")["isolation"], "pure")
+
+    def test_analysed_class_imported_by_absolute_name_is_followed(self):
+        root = self.tree({"pkg/__init__.py": "", "pkg/bill.py": '''
+            import requests
+
+            class Biller:
+                def __init__(self, url):
+                    self.url = url
+                def bill(self, amount):
+                    return requests.post(self.url, json={"a": amount})
+            ''', "pkg/svc.py": '''
+            from pkg.bill import Biller
+
+            def pay(amount):
+                return Biller("u").bill(amount)
+
+            def pay_later(amount):
+                biller = Biller("u")
+                return biller.bill(amount)
+            '''})
+        project = sm.Project([os.path.join(root, "pkg")])
+        for name in ("pay", "pay_later"):
+            self.assertIn("network", self.categories(project, name), name)
+            self.assertEqual(self.unresolved(self.fn(project, name)), [], name)
+
+    def test_low_level_os_and_pathlib_io_is_filesystem(self):
+        project = self.project({"files.py": '''
+            import os
+            from pathlib import Path
+
+            def write_low(path, data):
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT)
+                os.write(fd, data)
+
+            def link(a, b):
+                os.symlink(a, b)
+
+            def write_path(path, data):
+                with Path(path).open("w") as fh:
+                    fh.write(data)
+
+            def move(src, dst):
+                Path(src).rename(dst)
+
+            def names(base, title):
+                return os.path.join(base, title.replace(" ", "-")), Path(base).with_suffix(".txt")
+            '''})
+        for name in ("write_low", "link", "write_path", "move"):
+            self.assertIn("filesystem", self.categories(project, name), name)
+        self.assertEqual(self.fn(project, "names")["isolation"], "pure")  # str.replace and path arithmetic
+
+    def test_aliases_redefinitions_and_nested_classes_are_followed(self):
+        project = self.project({"m.py": '''
+            import sys, time
+            import requests
+
+            fetch = requests.get
+            now = time.time
+
+            if sys.platform == "win32":
+                def save(data):
+                    return data
+            else:
+                def save(data):
+                    open("/tmp/out", "w").write(data)
+
+            class Outer:
+                class Inner:
+                    @staticmethod
+                    def run():
+                        open("z", "w").write("1")
+
+            def get(url):
+                return fetch(url)
+
+            def stamp():
+                return now()
+
+            def keep(data):
+                return save(data)
+
+            def inner():
+                Outer.Inner.run()
+            '''})
+        self.assertEqual(self.categories(project, "get"), {"network"})
+        self.assertEqual(self.categories(project, "stamp"), {"clock"})
+        self.assertEqual(len(self.named(project, "save")), 2)
+        self.assertIn("filesystem", self.categories(project, "keep"))
+        self.assertIn("filesystem", self.categories(project, "inner"))
+
+    def test_unclosed_quotes_keep_line_numbers(self):
+        project = self.project({"view.jsx": '''
+            export function clean(s) {
+              return s.replace(/'/g, "");
+            }
+            export function Banner() {
+              return <p>Don't panic</p>;
+            }
+
+            export function load(url) {
+              return fetch(url);
+            }
+            '''})
+        self.assertEqual(self.fn(project, "Banner")["line"], 4)
+        load = self.fn(project, "load")
+        self.assertEqual((load["line"], load["effects"][0]["line"]), (8, 9))
+
+    def test_unclosed_import_strings_and_parse_errors_leak_nothing(self):
+        project = self.project({
+            "a.js": "import api from \"corp-api\nconst PASSWORD = '%s';\nexport function f() { return api.call(1); }\n" % FAKE_KEY,
+            "b.js": 'import x from "https://deploy:%s@cdn.example/x.js";\nexport function g() { return x.go(1); }\n' % FAKE_KEY})
+        report = project.report()
+        text = json.dumps(report) + sm.markdown(report)
+        self.assertNotIn(FAKE_KEY, text)
+        self.assertIn("https://[redacted]@cdn.example", text)
+        message = 'Missing parentheses in call to \'print\'. Did you mean print("postgres://u:%s@db/x")?' % FAKE_KEY
+        with mock.patch.object(sm.ast, "parse", side_effect=SyntaxError(message)):  # what Python 3.8 and 3.9 say
+            broken = self.project({"old.py": "x = 1\n"})
+        self.assertEqual(len(broken.parse_errors), 1)
+        self.assertNotIn(FAKE_KEY, json.dumps(broken.report()))
+
+    def test_long_identifiers_and_class_lookups_stay_fast(self):
+        started = time.time()
+        sm.PatternFile("x.js", "js", "function f(x) {\n  return " + "a" * 40000 + ";\n}\n")
+        self.assertLess(time.time() - started, 5)  # was 90 s: the call pattern restarted inside the word
+        project = self.project({"m.py": "class K:\n    def go(self):\n        return 1\n" + "".join(
+            "def f%d():\n    return K().go()\n" % n for n in range(20))})
+
+        class Counting(list):
+            reads = 0
+
+            def __iter__(self):
+                Counting.reads += 1
+                return list.__iter__(self)
+
+        project.records = Counting(project.records)
+        self.assertFalse(project.has_effects("m.K"))
+        self.assertEqual(Counting.reads, 0)  # a class's methods are looked up, not found by scanning every function
+
+    def test_constructing_pure_classes_is_not_a_blocker(self):
+        project = self.project({"m.py": '''
+            def a(v):
+                x = X()
+                return x.run(v)
+
+            class Y:
+                def m(self):
+                    return 1
+
+            class X:
+                def __init__(self):
+                    y = Y()
+                    self.k = y.m()
+                def run(self, v):
+                    return v + self.k
+            '''})
+        self.assertEqual({r["qualname"]: r["isolation"] for r in project.records},
+                         {"a": "pure", "Y.m": "pure", "X.__init__": "pure", "X.run": "pure"})
+
+    def test_links_and_unreadable_folders_are_reported(self):
+        root = self.tree({"a.py": "def ok(x):\n    return x\n", "sub/linked.py": "def l():\n    return 1\n",
+                          "shared/net.py": "import requests\ndef hit():\n    return requests.get('u')\n",
+                          "locked/x.py": "def x():\n    return 1\n"})
+        real_islink, real_walk = os.path.islink, os.walk
+
+        def islink(path):  # this machine may not be allowed to make symlinks: pretend two are
+            return os.path.basename(path) in ("shared", "linked.py") or real_islink(path)
+
+        def walk(top, onerror=None, followlinks=False):
+            for folder, dirs, names in real_walk(top, followlinks=followlinks):
+                if "locked" in dirs:
+                    dirs.remove("locked")
+                    onerror(PermissionError(13, "denied", os.path.join(folder, "locked")))
+                yield folder, dirs, names
+
+        with mock.patch.object(sm.os.path, "islink", islink), mock.patch.object(sm.os, "walk", walk):
+            project = sm.Project([root])
+        self.assertEqual({s["path"] for s in project.skipped}, {"shared/", "sub/linked.py", "locked/"})
+        self.assertEqual([r["qualname"] for r in project.records], ["ok"])
+        self.assertIn("2 folders not read (a symlink, a junction or unreadable)", project.report()["scan"]["gaps"])
+
+    @unittest.skipUnless(os.name == "nt", "junctions are a Windows feature")
+    def test_windows_junctions_are_not_followed(self):
+        outside = self.tree({"net.py": "import requests\ndef hit():\n    return requests.get('u')\n"})
+        root = self.tree({"a.py": "def ok(x):\n    return x\n"})
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", os.path.join(root, "shared"), outside], capture_output=True)
+        if made.returncode:
+            self.skipTest("could not make a junction")
+        project = sm.Project([root])
+        self.assertEqual([r["qualname"] for r in project.records], ["ok"])
+        self.assertIn("shared/", {s["path"] for s in project.skipped})
 
 
 # ------------------------------------------------------------------------------------------ scale

@@ -156,10 +156,10 @@ The skills appear as `change-forensics:blast-radius-checker`, `change-forensics:
 
 ```bash
 git submodule add https://github.com/Aminul1993/change-forensics vendor/change-forensics
-git -C vendor/change-forensics checkout v1.0.1
+git -C vendor/change-forensics checkout v1.1.0
 node vendor/change-forensics/cli/index.mjs install --providers=claude,cursor --scope=project
 git add .gitmodules vendor/change-forensics .claude/skills .cursor/skills
-git commit -m "Add change-forensics v1.0.1"
+git commit -m "Add change-forensics v1.1.0"
 ```
 
 The installed copies are ordinary files in your repo, so teammates get them from a normal clone. To upgrade, check out a newer tag in the submodule, run `node vendor/change-forensics/cli/index.mjs update --scope=project`, and commit the result.

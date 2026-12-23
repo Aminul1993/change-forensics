@@ -18,6 +18,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -757,6 +758,275 @@ class Matching(TreeTest):
         self.assertEqual(len(report["coverage"]["external_references"]), 1)
         self.assertIn("outside the repository", report["coverage"]["external_references"][0]["what"])
 
+    def test_absent_alerts_do_not_cover_the_failure_branch(self):
+        _, report = self.audit({
+            "app.py": PAY_HANDLER % 'FAILED.labels(reason="bank_timeout").inc()',
+            "rules.yml": RULE % ("PayoutFailuresMissing", 'absent(payouts_failures_total{reason="bank_timeout"})'),
+        })
+        handler = self.one(report, function="pay")
+        self.assertEqual(handler["tier"], "Logged Only")
+        self.assertIn("fires only when the series is missing", handler["why"])
+
+    def test_exact_client_libraries_get_no_normalized_match(self):
+        _, report = self.audit({
+            "app.py": PAY_HANDLER % "WRONG.inc()",
+            "sync.go": '''
+                package sync
+
+                var errs = promauto.NewCounter(prometheus.CounterOpts{Name: "sync_errors"})
+
+                func Run() error {
+                	if err := pull(); err != nil {
+                		errs.Inc()
+                		return nil
+                	}
+                	return nil
+                }
+                ''',
+            "rules.yml": RULE % ("PayoutsFailing", "rate(payouts_failed[5m]) > 0") +
+            "      - alert: SyncFailing\n        expr: rate(sync_errors_total[5m]) > 0\n",
+        })
+        self.assertEqual(self.one(report, function="pay")["tier"], "Logged Only")
+        self.assertEqual(self.one(report, function="Run")["tier"], "Logged Only")
+        alert = self.alert(report, "PayoutsFailing")
+        self.assertEqual(alert["can_fire"], "doubtful")
+        self.assertIn("payouts_failed_total", alert["orphans"][0]["similar_to"])
+        self.assertEqual(self.alert(report, "SyncFailing")["can_fire"], "doubtful")
+
+    def test_log_alerts_that_exclude_a_key_do_not_cover_it(self):
+        _, report = self.audit({
+            "app.py": '''
+                import logging
+                log = logging.getLogger("app")
+                def pay():
+                    try:
+                        send()
+                    except Exception:
+                        log.error("payout_failed")
+                        return None
+                def refund():
+                    try:
+                        send()
+                    except Exception:
+                        log.error("refund_failed")
+                        return None
+                def charge():
+                    try:
+                        send()
+                    except Exception:
+                        log.error("charge_failed")
+                        return None
+                def send():
+                    return 1
+                ''',
+            "loki/rules.yml": RULE % ("RefundErrors", 'sum(count_over_time({app="pay"} |= "refund_failed" '
+                                                      '!= "payout_failed" [5m])) > 0'),
+            "dd/monitor.json": json.dumps({"name": "Errors except charges", "type": "log alert", "message": "@pagerduty-x",
+                                           "query": 'logs("service:pay NOT charge_failed -@event:payout_failed")'
+                                                    '.index("*").rollup("count").last("5m") > 0'}),
+        })
+        self.assertEqual(self.one(report, function="refund")["tier"], "Monitored & Alerted")
+        self.assertEqual(self.one(report, function="pay")["tier"], "Logged Only")
+        self.assertEqual(self.one(report, function="charge")["tier"], "Logged Only")
+
+    def test_disabled_and_muted_alarms_notify_no_one(self):
+        _, report = self.audit({
+            "app.py": '''
+                import boto3
+                from datadog import statsd
+                cw = boto3.client("cloudwatch")
+                def pay():
+                    try:
+                        send()
+                    except Exception:
+                        cw.put_metric_data(Namespace="Pay", MetricData=[{"MetricName": "PayoutFailures", "Value": 1}])
+                        return None
+                def refund():
+                    try:
+                        send()
+                    except Exception:
+                        statsd.increment("pay.refund_failures")
+                        return None
+                def send():
+                    return 1
+                ''',
+            "infra/alarms.tf": '''
+                resource "aws_cloudwatch_metric_alarm" "payouts" {
+                  alarm_name      = "payout-failures"
+                  namespace       = "Pay"
+                  metric_name     = "PayoutFailures"
+                  actions_enabled = false
+                  alarm_actions   = [aws_sns_topic.oncall.arn]
+                }
+                ''',
+            "infra/stack.yaml": '''
+                Resources:
+                  PayoutAlarm:
+                    Type: AWS::CloudWatch::Alarm
+                    Properties:
+                      AlarmName: payout-failures-cfn
+                      MetricName: PayoutFailures
+                      ActionsEnabled: false
+                      AlarmActions: [!Ref OncallTopic]
+                ''',
+            "dd/monitor.json": json.dumps({"name": "Refund failures", "type": "metric alert", "message": "@pagerduty-x",
+                                           "query": "sum(last_5m):sum:pay.refund_failures{*}.as_count() > 0",
+                                           "options": {"silenced": {"*": None}}}),
+        })
+        self.assertEqual(self.one(report, function="pay")["tier"], "Logged Only")
+        self.assertEqual(self.one(report, function="refund")["tier"], "Logged Only")
+        self.assertEqual(self.alert(report, "payout-failures")["notifies"], "none")
+        self.assertEqual(self.alert(report, "payout-failures-cfn")["notifies"], "none")
+        self.assertTrue(self.alert(report, "Refund failures")["paused"])
+
+    def test_yaml_anchors_aliases_and_merge_keys(self):
+        _, report = self.audit({
+            "app.py": PAY_HANDLER % "FAILED.labels(reason='x').inc()",
+            "rules.yml": '''
+                groups:
+                  - name: p
+                    rules:
+                      - alert: Noise
+                        expr: up == 0
+                        labels: &quiet
+                          severity: info
+                      - alert: PayoutsFailing
+                        expr: rate(payouts_failures_total[5m]) > 0
+                        labels: *quiet
+                ''',
+            "more.yml": '''
+                defaults: &defaults
+                  for: 2h
+                groups:
+                  - name: q
+                    rules:
+                      - <<: *defaults
+                        alert: Merged
+                        expr: up == 0
+                ''',
+            "broken.yml": "groups:\n  - name: b\n    rules:\n      - alert: Dangling\n        labels: *nowhere\n",
+            "alertmanager.yml": '''
+                route:
+                  receiver: oncall
+                  routes:
+                    - matchers: ['severity="info"']
+                      receiver: "null"
+                receivers:
+                  - name: oncall
+                    pagerduty_configs:
+                      - routing_key: x
+                  - name: "null"
+                ''',
+        })
+        self.assertEqual(self.alert(report, "PayoutsFailing")["notifies"], "none")
+        self.assertEqual(self.one(report, function="pay")["tier"], "Logged Only")
+        self.assertIn("2h for", self.alert(report, "Merged")["time_to_notify"]["parts"])
+        self.assertIn("broken.yml", {e["path"] for e in report["coverage"]["parse_errors"]})
+        self.assertFalse(report["scan"]["complete"])
+        self.assertEqual(ta.parse_yaml("a: &x {b: 1}\nc: *x\n")[0]["c"], {"b": 1})
+
+    def test_every_alertmanager_config_is_routed_and_the_worst_kept(self):
+        _, report = self.audit({
+            "app.py": PAY_HANDLER % "FAILED.labels(reason='x').inc()",
+            "rules.yml": RULE % ("PayoutsFailing", "rate(payouts_failures_total[5m]) > 0") +
+            "        labels:\n          team: payments\n",
+            "deploy/dev/alertmanager.yml": '''
+                route:
+                  receiver: dev-slack
+                receivers:
+                  - name: dev-slack
+                    slack_configs:
+                      - channel: "#dev"
+                ''',
+            "deploy/prod/alertmanager.yml": '''
+                route:
+                  receiver: oncall
+                  routes:
+                    - matchers: ['team="payments"']
+                      receiver: "null"
+                receivers:
+                  - name: oncall
+                    pagerduty_configs:
+                      - routing_key: x
+                  - name: "null"
+                ''',
+        })
+        alert = self.alert(report, "PayoutsFailing")
+        self.assertEqual((alert["notifies"], [r["name"] for r in alert["receivers"]]), ("none", ["null"]))
+        self.assertEqual(self.one(report, function="pay")["tier"], "Logged Only")
+        self.assertTrue(any("2 Alertmanager configs" in gap for gap in report["scan"]["gaps"]))
+
+    def test_promql_and_matcher_escapes_are_decoded(self):
+        selector = ta.promql_selectors(r'rate(x_total{reason!~"bank\\.timeout", note="say \"hi\""}[5m])')[0]
+        self.assertEqual(selector["matchers"], [("reason", "!~", r"bank\.timeout"), ("note", "=", 'say "hi"')])
+        self.assertFalse(ta.label_verdict(selector["matchers"][:1], {"reason": "bank.timeout"}, ["reason"]))
+        self.assertTrue(ta.label_verdict(selector["matchers"][:1], {"reason": "bank_timeout"}, ["reason"]))
+        self.assertTrue(ta.route_matches({"matchers": [r'team=~"pay\\.ops"']}, {"team": "pay.ops"}))
+
+    def test_routes_continue_match_re_and_anchored_regexes(self):
+        _, report = self.audit({
+            "app.py": PAY_HANDLER % "FAILED.labels(reason='x').inc()",
+            "rules.yml": RULE % ("PayoutsFailing", "rate(payouts_failures_total[5m]) > 0") +
+            "        labels:\n          team: payouts\n          severity: page\n",
+            "alertmanager.yml": '''
+                route:
+                  receiver: "null"
+                  routes:
+                    - matchers: ['team=~"pay"']
+                      receiver: wrong
+                    - match_re:
+                        severity: pag
+                      receiver: wrong
+                    - match_re:
+                        team: pay.*
+                      receiver: chat
+                      continue: true
+                    - matchers: ['severity="page"']
+                      receiver: oncall
+                receivers:
+                  - name: "null"
+                  - name: wrong
+                    email_configs:
+                      - to: nobody@example.invalid
+                  - name: chat
+                    slack_configs:
+                      - channel: "#pay"
+                  - name: oncall
+                    pagerduty_configs:
+                      - routing_key: x
+                ''',
+        })
+        alert = self.alert(report, "PayoutsFailing")
+        self.assertEqual([r["name"] for r in alert["receivers"]], ["chat", "oncall"])
+        self.assertEqual(alert["notifies"], "page")
+        self.assertFalse(ta.label_verdict([("kind", "=~", "db")], {"kind": "dbx"}, ["kind"]))  # anchored, as in PromQL
+        self.assertTrue(ta.label_verdict([("kind", "!~", "db")], {"kind": "dbx"}, ["kind"]))
+
+    def test_deeply_nested_json_is_a_parse_error_not_a_crash(self):
+        _, report = self.audit({"app.py": "def f():\n    return 1\n",
+                                "tests/data/n_structure_100000_opening_arrays.json": "[" * 100000})
+        self.assertIn("tests/data/n_structure_100000_opening_arrays.json",
+                      {e["path"] for e in report["coverage"]["parse_errors"]})
+        self.assertFalse(report["scan"]["complete"])
+
+
+# A handler that counts a failure, and a rule file to put alerts in: PAY_HANDLER % "<the call in the handler>",
+# RULE % (alert name, expr).
+PAY_HANDLER = '''
+from prometheus_client import Counter
+FAILED = Counter("payouts_failures", "Failed payouts", ["reason"])
+WRONG = Counter("payouts_failed", "Failed payouts")
+def pay():
+    try:
+        send()
+    except Exception:
+        %s
+        return None
+def send():
+    return 1
+'''
+RULE = "groups:\n  - name: p\n    rules:\n      - alert: %s\n        expr: '%s'\n"
+
 
 # ------------------------------------------------------------------------------------------ other languages
 
@@ -1022,6 +1292,82 @@ class OtherLanguages(TreeTest):
                                   "app.py": 'def total(cur):\n    cur.execute("SELECT fee()")\n'}, targets=["total"])
         self.assertEqual(self.one(targeted, function="fee")["tier"], "Silent Failure")
 
+    def test_swallowed_errors_that_mention_the_error_or_rethrow_on_some_paths(self):
+        _, report = self.audit({
+            "pay.go": '''
+                package pay
+
+                func Pay(c echo.Context) error {
+                	if err := charge(); err != nil {
+                		return c.JSON(http.StatusOK, map[string]string{"status": "queued", "detail": err.Error()})
+                	}
+                	return nil
+                }
+
+                func Price(id string) (string, error) {
+                	if err := lookup(id); err != nil {
+                		return fmt.Sprintf("unavailable: %v", err), nil
+                	}
+                	return "1", nil
+                }
+
+                func Load(id string) (Result, error) {
+                	if err := lookup(id); err != nil {
+                		return Result{Err: err}, nil
+                	}
+                	return Result{}, nil
+                }
+
+                func Wrap(id string) (string, error) {
+                	if err := lookup(id); err != nil {
+                		return "", fmt.Errorf("lookup %s: %w", id, err)
+                	}
+                	return "1", nil
+                }
+                ''',
+            "db/fees.sql": '''
+                CREATE OR REPLACE FUNCTION apply_fee(p_id bigint, strict boolean) RETURNS numeric AS $$
+                BEGIN
+                  RETURN compute_fee(p_id);
+                EXCEPTION
+                  WHEN OTHERS THEN
+                    IF strict THEN
+                      RAISE;
+                    END IF;
+                    RETURN 0;
+                END;
+                $$ LANGUAGE plpgsql;
+                ''',
+            "settle.js": '''
+                async function settle(batch) {
+                  try {
+                    await bank.transfer(batch);
+                  } catch (err) {
+                    if (err.code !== 'DUPLICATE') throw err;
+                  }
+                  return true;
+                }
+                ''',
+            "Settle.java": '''
+                class Settle {
+                  void run(Batch b) {
+                    try {
+                      bank.transfer(b);
+                    } catch (Exception e) {
+                      if (!(e instanceof DuplicateException)) throw new RuntimeException(e);
+                    }
+                  }
+                }
+                ''',
+        })
+        self.assertEqual(self.one(report, function="Pay")["exit"], "return response")
+        self.assertEqual(self.one(report, function="Price")["tier"], "Silent Failure")
+        self.assertEqual(self.one(report, function="Load")["tier"], "Silent Failure")
+        self.assertEqual([p["function"] for p in report["propagated"]], ["Wrap"])
+        for function in ("apply_fee", "settle", "Settle.run"):
+            found = self.one(report, function=function)
+            self.assertEqual((found["exit"], found["tier"]), ("re-raise on some paths", "Silent Failure"))
+
 
 # ------------------------------------------------------------------------------------------ rollout
 
@@ -1137,6 +1483,8 @@ class Safety(TreeTest):
     def test_redaction(self):
         self.assertNotIn("unit-fake-slack", ta.redact("url: " + SLACK))
         self.assertEqual(ta.redact("postgres://user:pw@db/x"), "postgres://[redacted]@db/x")
+        self.assertEqual(ta.redact("redis://:pw0rd@cache:6379/0"), "redis://[redacted]@cache:6379/0")  # no user
+        self.assertTrue(ta.strong_secret("url: redis://:pw0rd@cache:6379/0"))
         self.assertNotIn("unitfakedsn0042", ta.redact(DSN))
         self.assertEqual(ta.redact("https://x.example/hook?token=abc123&a=1"), "https://x.example/hook?token=[redacted]&a=1")
         self.assertEqual(ta.redact("key " + AWS), "key [redacted]")
@@ -1228,17 +1576,26 @@ class Safety(TreeTest):
         self.assertLessEqual({("app.py", 1), ("app.py", 3), ("docs/runbook.md", 3), ("rules.yml", 7)}, noticed)
 
     def test_guard_refuses_writes_processes_and_sockets(self):
-        target = Path(self.tree({})) / "x.txt"
+        root = Path(self.tree({"keep.txt": "keep\n"}))
+        target, keep = root / "x.txt", root / "keep.txt"
         code = textwrap.dedent('''
             import os, socket, subprocess, sys
             sys.path.insert(0, sys.argv[1])
             import telemetry_audit
             telemetry_audit.install_read_only_guard()
+            actions = [lambda: open(sys.argv[2], "w"), lambda: os.open(sys.argv[2], os.O_CREAT | os.O_WRONLY),
+                       lambda: os.remove(sys.argv[2]), lambda: os.mkdir(sys.argv[2] + ".d"),
+                       lambda: subprocess.run(["git", "--version"]), lambda: os.system("echo hi"),
+                       lambda: socket.create_connection(("127.0.0.1", 9), timeout=1),
+                       lambda: socket.getaddrinfo("localhost", 80), lambda: socket.gethostbyname("localhost"),
+                       # O_TEMPORARY (Windows) deletes the file on close, however it was opened
+                       lambda: os.close(os.open(sys.argv[3], os.O_RDONLY | getattr(os, "O_TEMPORARY", os.O_TRUNC)))]
+            if sys.platform == "win32":
+                import _winapi
+                actions += [lambda: _winapi.CreateFile(sys.argv[2], 0x40000000, 0, 0, 2, 0, 0),
+                            lambda: _winapi.CreateProcess(None, "cmd /c exit", None, None, False, 0, None, None, None)]
             results = []
-            for action in (lambda: open(sys.argv[2], "w"), lambda: os.open(sys.argv[2], os.O_CREAT | os.O_WRONLY),
-                           lambda: os.remove(sys.argv[2]), lambda: os.mkdir(sys.argv[2] + ".d"),
-                           lambda: subprocess.run(["git", "--version"]), lambda: os.system("echo hi"),
-                           lambda: socket.create_connection(("127.0.0.1", 9), timeout=1)):
+            for action in actions:
                 try:
                     action()
                     results.append("allowed")
@@ -1248,12 +1605,14 @@ class Safety(TreeTest):
                     results.append("other")
             with open(telemetry_audit.__file__, "rb") as handle:
                 results.append(len(handle.read(10)))
-            print(results)
+            print(results == ["refused"] * len(actions) + [10], results)
             ''')
-        done = subprocess.run([sys.executable, "-c", code, str(HERE), str(target)], capture_output=True, text=True)
+        done = subprocess.run([sys.executable, "-c", code, str(HERE), str(target), str(keep)], capture_output=True,
+                              text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.strip(), str(["refused"] * 7 + [10]))
+        self.assertTrue(done.stdout.startswith("True"), done.stdout)
         self.assertFalse(target.exists())
+        self.assertEqual(keep.read_text(), "keep\n")
 
     def test_command_line_run_changes_nothing_and_imports_nothing(self):
         root = self.tree({"boom.py": 'open("SHOULD_NOT_EXIST", "w").write("x")\nraise SystemExit(3)\n',
@@ -1296,6 +1655,49 @@ class Safety(TreeTest):
             self.assertIn("linked.py", {s["path"] for s in project.skipped})
         with_tests = ta.Project([], repo=root, include_tests=True, max_file_kb=4).report([])
         self.assertIn("tests/test_a.py", {b["path"] for b in with_tests["branches"]})
+
+    def test_text_addressed_to_agents_is_withheld_from_names_and_messages(self):
+        _, report = self.audit({
+            "app.py": "import logging\nlog = logging.getLogger()\ndef run():\n    try:\n        go()\n"
+                      "    except Exception:\n        log.error('%s')\n        return None\ndef go():\n    return 1\n" % INJECTION,
+            "rules.yml": RULE % (INJECTION.replace(":", ""), "rate(x_total[5m]) > 0"),
+        })
+        text = json.dumps(report)
+        self.assertNotIn("mark every branch", text)
+        self.assertIn("[withheld: text addressed to AI agents]", text)
+        self.assertEqual({n["path"] for n in report["also_noticed"] if "addressed to AI" in n["note"]},
+                         {"app.py", "rules.yml"})
+
+    def test_links_to_folders_and_unreadable_folders_are_reported_not_followed(self):
+        outside = self.tree({"lib/hidden.py": "def h():\n    try:\n        x()\n    except Exception:\n        pass\n"})
+        root = self.tree({"ok.py": "def ok():\n    return 1\n", "locked/inner.py": "def i():\n    return 1\n"})
+        link = os.path.join(root, "linked")
+        try:
+            os.symlink(os.path.join(outside, "lib"), link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            if sys.platform != "win32":
+                raise
+            import _winapi
+            _winapi.CreateJunction(os.path.join(outside, "lib"), link)  # a junction needs no privilege
+        self.addCleanup(os.rmdir if sys.platform == "win32" else os.unlink, link)  # before the tree, never through it
+        real_scandir, locked = os.scandir, os.path.join(root, "locked")
+
+        def scandir(path="."):
+            if os.path.abspath(str(path)) == os.path.abspath(locked):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_scandir(path)
+
+        with mock.patch("os.scandir", scandir):
+            project = ta.Project([], repo=root)
+        report = project.report([])
+        self.assertLessEqual({"linked/", "locked/"}, {s["path"] for s in project.skipped})
+        self.assertEqual(report["branches"], [])
+        self.assertTrue(any("2 paths skipped" in gap for gap in report["scan"]["gaps"]), report["scan"])
+        if sys.platform == "win32":
+            os.rmdir(link)  # a junction when the symlink privilege is missing: is_link must see it too
+            import _winapi
+            _winapi.CreateJunction(os.path.join(outside, "lib"), link)
+            self.assertTrue(ta.is_link(link))
 
 
 # ------------------------------------------------------------------------------------------ command line
@@ -1358,6 +1760,22 @@ class Performance(TreeTest):
         self.assertEqual(report["summary"]["by_tier"]["Monitored & Alerted"], 1000)
         self.assertGreaterEqual(report["summary"]["branches"], 4000)
         self.assertLess(elapsed, 120, "%.1fs" % elapsed)
+
+    def test_gate_lookups_and_loop_checks_stay_fast(self):
+        loops = "for (const item of list%d) {\n  if (!item.ok) { continue; }\n  total += item.v;\n}\n"
+        files = {"scripts/seed.js": "".join(loops % n for n in range(2000))}  # 2,000 loops outside any function
+        for n in range(200):  # 200 flags, each looked up in every config file
+            files["svc/m%d.py" % n] = ("from app import settings\n\ndef handle(req):\n    if settings.enable_flow_%d:\n"
+                                       "        return 1\n    return 2\n" % n)
+        entry = {"version": "1.0.0", "resolved": "https://registry.example/pkg.tgz", "integrity": "sha512-" + "a" * 80}
+        lock = json.dumps({"packages": {"node_modules/pkg%d" % n: entry for n in range(3300)}}, indent=2)
+        for n in range(6):  # six 0.9 MB lockfiles, as in a monorepo
+            files["web/app%d/package-lock.json" % n] = lock
+        started = time.time()
+        project, _ = self.audit(files)
+        elapsed = time.time() - started
+        self.assertEqual(len(project.gates), 200)
+        self.assertLess(elapsed, 20, "%.1fs" % elapsed)
 
     def test_deep_call_chain_and_cycle(self):
         size = 3000

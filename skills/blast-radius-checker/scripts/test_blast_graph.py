@@ -160,6 +160,15 @@ class Graph(unittest.TestCase):
         self.assertEqual([c["id"] for c in results["consumers"]][:2], ["pricing", "reorder"])
         self.assertEqual({c["id"]: c["downstream"] for c in results["consumers"]}, {"pricing": 0, "reorder": 0, "badge": 0})
 
+    def test_cycle_members_count_what_depends_on_the_other_members(self):
+        # report and dashboard depend on mirror, which depends on view: both depend on view too.
+        data = analysis([("view", 1), ("mirror", 1), ("report", 2), ("dashboard", 2)],
+                        [("T", "view", "verified"), ("view", "mirror", "verified"), ("mirror", "view", "verified"),
+                         ("mirror", "report", "verified"), ("report", "dashboard", "verified")])
+        results = bg.analyse(data)
+        self.assertEqual({c["id"]: c["downstream"] for c in results["consumers"]},
+                         {"view": 2, "mirror": 2, "report": 1, "dashboard": 0})
+
     def test_consumers_without_their_own_failure_are_labelled(self):
         data = analysis([("view", 1), ("report", 2), ("readers", 3), ("other", 1)],
                         [("T", "view", "verified"), ("view", "report", "verified"), ("report", "readers", "verified"),

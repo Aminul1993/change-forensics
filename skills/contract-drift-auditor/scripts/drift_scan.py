@@ -45,7 +45,6 @@ FINDING_CHECKS = (
     "param-read-not-declared", "param-declared-not-read", "param-default-differs", "constraint-not-checked",
     "length-differs", "enum-differs", "sql-table-not-declared", "sql-column-not-declared", "sql-insert-omits-required",
 )
-SIGNALS = ("silent", "loud")
 FALLBACKS = ("default", "implicit-null", "presence-check", "caught", "raises")
 
 SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "bower_components", "vendor", "third_party", "dist",
@@ -120,7 +119,7 @@ SECURITY_HINT = re.compile(r"(?i)secret|token|passw|api[_-]?key|private|signing|
 
 # ------------------------------------------------------------------------------- read-only guard
 
-WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | getattr(os, "O_TEMPORARY", 0)
 BLOCKED_EVENTS = {
     "os.remove", "os.rename", "os.rmdir", "os.mkdir", "os.chmod", "os.chown", "os.link", "os.symlink",
     "os.truncate", "os.utime", "os.chflags", "os.lchflags", "os.lchmod", "os.lchown", "os.removexattr",
@@ -129,7 +128,8 @@ BLOCKED_EVENTS = {
     "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.startfile", "os.fork", "os.forkpty", "os.kill",
     "os.killpg", "pty.spawn", "socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg",
     "urllib.Request", "ftplib.connect", "smtplib.connect", "http.client.connect", "webbrowser.open",
-    "ctypes.dlopen", "sqlite3.connect",
+    "ctypes.dlopen", "sqlite3.connect", "_winapi.CreateProcess", "_winapi.CreateFile", "_winapi.CreateNamedPipe",
+    "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr",
 }
 _GUARD = {"on": False}
 
@@ -177,12 +177,12 @@ def read_text(path, max_bytes):
 
 
 SECRET_NAME = re.compile(r"(?i)secret|passw|pwd|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|"
-                         r"auth|signing|cookie[_-]?key|salt|dsn|(^|_)key$")
+                         r"auth|signing|cookie[_-]?key|salt|dsn|(^|_)key$|(^|_)pass($|_)|passphrase")
 SECRET_VALUE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|"
     r"\bgithub_pat_\w{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|"
     r"\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{5,}|\bAIza[0-9A-Za-z_-]{30,}")
-URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,30}://)[^/\s:@]*:[^/\s@]+@")  # the user may be empty: redis://:pw@
 PLAIN_VALUE = re.compile(r"^[\w.:/@%+,=*~^${}\[\]-]{0,80}$")
 
 
@@ -385,6 +385,8 @@ def _flow(text, line):
         if pos[0] >= len(text):
             raise ParseError("unexpected end of a flow collection", line)
         char = text[pos[0]]
+        if char == "*":
+            raise ParseError("YAML alias inside a flow collection is not supported", line)
         if char == "[":
             return sequence()
         if char == "{":
@@ -445,11 +447,30 @@ def _flow(text, line):
     return result
 
 
+YAML_ALIAS = re.compile(r"\*([^\s\[\]{},]+)")
+
+
+def _merged(result):
+    """Apply YAML merge keys (`<<: *base` or `<<: [*a, *b]`): keys the mapping sets itself win."""
+    sources, line = result.pop("<<", None), result.lines.pop("<<", None)
+    for source in sources if isinstance(sources, list) else [sources]:
+        for key, value in source.items() if isinstance(source, dict) else ():
+            if key not in result:
+                result[key], result.lines[key] = value, line
+    return result
+
+
 class _YamlParser:
     def __init__(self, lines, first_line):
         self.raw = lines
         self.first = first_line
         self.index = 0
+        self.anchors = {}
+
+    def alias(self, name, index):
+        if name not in self.anchors:
+            raise ParseError("unknown YAML alias *%s" % name, self.number(index))
+        return self.anchors[name]
 
     def number(self, index):
         return self.first + index
@@ -493,12 +514,12 @@ class _YamlParser:
         while True:
             head = self.peek()
             if head is None or head[1] < indent:
-                return result
+                return _merged(result)
             index, current, content = head
             if current > indent:
                 raise ParseError("unexpected indentation", self.number(index))
             if content == "-" or content.startswith(("- ", "-\t")):
-                return result
+                return _merged(result)
             pair = _split_key(content)
             if pair is None:
                 raise ParseError("expected 'key: value'", self.number(index))
@@ -534,11 +555,21 @@ class _YamlParser:
             result.lines.append(self.number(index))
 
     def value(self, rest, parent_indent, index):
-        rest = rest.strip()
-        while rest[:1] in ("&", "!") and " " in rest:
-            rest = rest.split(None, 1)[1].strip()
-        if rest[:1] in ("&", "!"):
-            rest = ""
+        rest, anchor = rest.strip(), None
+        while rest[:1] in ("&", "!"):
+            token, _, rest = rest.partition(" ")
+            anchor, rest = token[1:] if token[0] == "&" else anchor, rest.strip()
+        result = self.node(rest, parent_indent, index)
+        if anchor:
+            self.anchors[anchor] = result
+        return result
+
+    def node(self, rest, parent_indent, index):
+        alias = YAML_ALIAS.fullmatch(rest)
+        if alias:
+            return self.alias(alias.group(1), index)
+        if re.fullmatch(r"\[\s*%s(?:\s*,\s*%s)*\s*\]" % ((YAML_ALIAS.pattern,) * 2), rest):  # `<<: [*a, *b]`
+            return [self.alias(name.strip()[1:], index) for name in rest[1:-1].split(",")]
         if rest == "":
             head = self.peek()
             if head is not None and (head[1] > parent_indent or (
@@ -605,7 +636,8 @@ def _balanced(text):
 
 def parse_yaml(text):
     """Every document in a YAML file, as YMap/YList/scalars. Covers the block and flow styles that
-    config files and manifests use; anchors are dropped, aliases stay as '*name' strings."""
+    config files and manifests use, with anchors, aliases and `<<` merge keys. An unknown alias, or an
+    alias inside a flow mapping, is a ParseError, so the file is reported as not read."""
     documents, current, start = [], [], 1
     for number, line in enumerate(text.split("\n"), 1):
         if re.match(r"^(---|\.\.\.)(\s|$)", line):
@@ -1451,7 +1483,8 @@ class LineIndex:
 
 Q = r"""(['"`])"""
 NAME = r"([A-Za-z_][A-Za-z0-9_]*)"
-LITERAL_DEFAULT = re.compile(r"""^\s*(?:(['"`])((?:\\.|(?!\1).)*)\1|(-?\d+(?:\.\d+)?)\b|(true|false|nil|null|None|undefined)\b|([\w$.]+(?:\([^()]*\))?))""")
+# The string branches can't both take a backslash, so an unclosed string full of escapes can't backtrack exponentially.
+LITERAL_DEFAULT = re.compile(r"""^\s*(?:(['"`])((?:\\.|(?!\1)[^\\\n])*)\1|(-?\d+(?:\.\d+)?)\b|(true|false|nil|null|None|undefined)\b|([\w$.]+(?:\([^()]*\))?))""")
 JS_FALLBACK = re.compile(r"^\s*\)?\s*(\?\?|\|\|)")
 ENV_PATTERNS = {
     "js": [
@@ -1493,7 +1526,7 @@ SHELL_PLAIN = re.compile(r"(?<![\w$])\$([A-Z][A-Z0-9_]{2,})\b")
 JS_DYNAMIC = re.compile(r"\b(?:process\.env|import\.meta\.env|Bun\.env)\[\s*(?!['\"][A-Za-z_]\w*['\"]\s*\])(`([A-Za-z0-9_]*)\$\{)?")
 JS_DESTRUCTURE = re.compile(r"\{([^{}]*)\}\s*=\s*(?:process\.env|import\.meta\.env)\b")
 CONFIG_PATTERNS = {
-    "js": re.compile(r"\b([\w$.]*(?:config|conf|cfg|settings|nconf))\.(get|has)\(\s*" + Q + r"([\w.:-]+)\1\s*(,)?", re.I),
+    "js": re.compile(r"\b([\w$.]*(?:config|conf|cfg|settings|nconf))\.(get|has)\(\s*" + Q + r"([\w.:-]+)\3\s*(,)?", re.I),
     "go": re.compile(r"\bviper\.(Get\w*|SetDefault|IsSet)\(\s*\"([\w.-]+)\"\s*(,)?"),
     "java": re.compile(r"@Value\(\s*\"\$\{([\w.-]+)(:([^}]*))?\}\"\s*\)|\b\w*(?:env|environment)\.getProperty\(\s*\"([\w.-]+)\"\s*(,)?", re.I),
     "csharp": re.compile(r"\b(\w*(?:config|configuration|settings))(?:\.GetSection\(\s*\"([\w:.-]+)\"\s*\))?"
@@ -1514,7 +1547,7 @@ JS_PAYLOAD = re.compile(r"\b(?:req|request|ctx\.request|ctx)\.(body|query|header
 JS_PAYLOAD_DESTRUCTURE = re.compile(r"\{([^{}]*)\}\s*=\s*(?:req|request|ctx\.request|ctx)\.(body|query)\b")
 JS_WHOLE_BODY = re.compile(r"\b(?:req|request|ctx\.request)\.body\b(?!\s*(?:\?\.|\.|\[))")
 GO_ROUTE = re.compile(r"\.(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Get|Post|Put|Patch|Delete|Head|Options)\(\s*\"(/[^\"]*)\"")
-GO_HANDLE = re.compile(r"\.(?:HandleFunc|Handle)\(\s*\"((?:[A-Z]+ )?/[^\"]*)\"[^\n]*?(?:\.Methods\(([^)]*)\))?")
+GO_HANDLE = re.compile(r"\.(?:HandleFunc|Handle)\(\s*\"((?:[A-Z]+ )?/[^\"]*)\"(?:[^\n]*?\.Methods\(([^)]*)\))?")
 RUBY_ROUTE = re.compile(r"^\s*(get|post|put|patch|delete|match)\s+" + Q + r"([^'\"]+)\2", re.M)
 SPRING_MAPPING = re.compile(r"@(Get|Post|Put|Patch|Delete|Request)Mapping\b(?:\(([^)]*)\))?")
 SPRING_PARAM = re.compile(r"@(RequestParam|RequestHeader)\b(?:\(([^)]*)\))?\s+(?:final\s+)?[\w<>\[\], ?]+?\s+(\w+)\s*[,)]")
@@ -1646,8 +1679,8 @@ class PatternFile:
             rest = self.text[match.end():match.end() + 200].split("\n", 1)[0]
             kind, default, key = "implicit-null", None, None
             if self.lang == "js":
-                key = match.group(3).replace(":", ".")
-                if match.group(4):
+                key = match.group(4).replace(":", ".")
+                if match.group(5):
                     kind, default = "default", _literal_default(rest)
                 elif match.group(2) == "get":
                     kind = "raises" if match.group(1).split(".")[-1].lower() == "config" else "implicit-null"
@@ -1950,7 +1983,7 @@ class Schema:
 
     def __init__(self):
         self.tables, self.dropped_tables, self.dropped_columns, self.renamed_columns = {}, {}, {}, {}
-        self.renamed_tables, self.enums, self.files = {}, {}, []
+        self.renamed_tables, self.enums = {}, {}
 
     def column(self, part, where):
         match = re.match(r"\s*(\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$]*)\s*(.*)$", part, re.S)
@@ -2092,8 +2125,11 @@ class Schema:
             elif re.match(r"(?i)DROP\s+NOT\s+NULL\b", rest):
                 info["not_null"] = False
             else:
-                _, new = self.column(ident(match.group(1)) + " " + re.sub(r"(?i)^(SET\s+DATA\s+)?TYPE\s+", "", rest), where)
-                if new:
+                typed = re.match(r"(?i)(SET\s+DATA\s+)?TYPE\s+", rest)
+                _, new = self.column(ident(match.group(1)) + " " + rest[typed.end() if typed else 0:], where)
+                if new and typed:  # Postgres keeps NOT NULL, DEFAULT and CHECK across a type change
+                    info.update(type=new["type"], length=new["length"], enum=new["enum"] or info["enum"])
+                elif new:  # MySQL's MODIFY restates the whole column
                     new.update(path=info["path"], line=info["line"])
                     info.update(new)
         return None
@@ -2197,14 +2233,14 @@ CONSTRAINT_KEYS = ("type", "format", "default", "maximum", "minimum", "exclusive
                    "maxLength", "minLength", "enum", "pattern")
 
 
-def schema_fields(doc, schema, rel, depth=0):
+def schema_fields(doc, schema, depth=0):
     """(name, constraints, line, required) for each property of an object schema, following allOf and $ref."""
     schema = resolve_ref(doc, schema)
     if not isinstance(schema, dict) or depth > 6:
         return []
     fields = []
     for part in schema.get("allOf") or []:
-        fields += schema_fields(doc, part, rel, depth + 1)
+        fields += schema_fields(doc, part, depth + 1)
     required = set(schema.get("required") or [])
     properties = schema.get("properties") or {}
     for name, prop in properties.items():
@@ -2243,7 +2279,7 @@ def openapi_spec(doc, rel):
                     continue
                 where = param.get("in")
                 if where == "body":
-                    for name, constraints, field_line, required in schema_fields(doc, param.get("schema"), rel):
+                    for name, constraints, field_line, required in schema_fields(doc, param.get("schema")):
                         fields.append(dict(constraints, name=name, location="body", required=required, line=field_line))
                     continue
                 schema = resolve_ref(doc, param.get("schema")) if isinstance(param.get("schema"), dict) else param
@@ -2256,14 +2292,14 @@ def openapi_spec(doc, rel):
                 media = next((m for m in content if "json" in m), None) or next(iter(content))
                 where = "form" if "form" in media else "body"
                 media_schema = (content.get(media) or {}).get("schema") if isinstance(content.get(media), dict) else None
-                for name, constraints, field_line, required in schema_fields(doc, media_schema, rel):
+                for name, constraints, field_line, required in schema_fields(doc, media_schema):
                     fields.append(dict(constraints, name=name, location=where, required=required, line=field_line))
             operations.append({"method": method.upper(), "raw": raw, "path": rel, "line": line, "fields": fields,
                                "operation_id": operation.get("operationId")})
     schemas = {}
     components = (doc.get("components") or {}).get("schemas") if isinstance(doc.get("components"), dict) else None
     for name, schema in ((components or doc.get("definitions") or {}).items()):
-        schemas[name] = schema_fields(doc, schema, rel)
+        schemas[name] = schema_fields(doc, schema)
     return {"operations": operations, "bases": bases, "schemas": schemas, "path": rel}
 
 
@@ -2431,7 +2467,7 @@ def env_blocks(rel, node, source, out):
     return out
 
 
-def flatten(node, rel, prefix=(), line=None, out=None):
+def flatten(node, prefix=(), line=None, out=None):
     """Leaf keys of a config document as (path tuple, line, value)."""
     out = [] if out is None else out
     if isinstance(node, dict) and node:
@@ -2439,7 +2475,7 @@ def flatten(node, rel, prefix=(), line=None, out=None):
             if str(key).startswith("$schema"):
                 continue
             key_line = node.lines.get(key, line) if isinstance(node, YMap) else line
-            flatten(value, rel, prefix + (str(key),), key_line, out)
+            flatten(value, prefix + (str(key),), key_line, out)
     elif prefix:
         out.append((prefix, line, node))
     return out
@@ -2469,16 +2505,30 @@ class Facts:
         self.files, self.unrecognised, self.limit_hit = 0, 0, False
 
 
+def is_link(path):
+    """A symlink, or a Windows junction (mount-point reparse tag), which os.path.islink doesn't see before 3.12."""
+    try:
+        return os.path.islink(path) or getattr(os.lstat(path), "st_reparse_tag", 0) == 0xA0000003
+    except OSError:
+        return False
+
+
 def iter_files(root, excludes, max_files, facts):
     def excluded(rel):
         return any(fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel + "/", pattern) for pattern in excludes)
 
+    def unreadable(error):
+        rel = os.path.relpath(error.filename or root, root).replace(os.sep, "/")
+        facts.skipped.append({"path": rel, "reason": "unreadable folder (%s)" % error.__class__.__name__})
+
     count = 0
-    for folder, dirs, names in os.walk(root, followlinks=False):
+    for folder, dirs, names in os.walk(root, onerror=unreadable, followlinks=False):
         rel_folder = os.path.relpath(folder, root).replace(os.sep, "/")
         rel_folder = "" if rel_folder == "." else rel_folder + "/"
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.endswith(".egg-info")
-                         and not os.path.islink(os.path.join(folder, d)) and not excluded(rel_folder + d))
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.endswith(".egg-info") and not excluded(rel_folder + d))
+        for linked in [d for d in dirs if is_link(os.path.join(folder, d))]:
+            dirs.remove(linked)
+            facts.skipped.append({"path": rel_folder + linked, "reason": "symlink (not followed)"})
         for name in sorted(names):
             rel = rel_folder + name
             if excluded(rel):
@@ -2609,14 +2659,14 @@ def collect_file(facts, rel, role, fmt, text, root, sql_files):
         else:
             entries = []
             for doc in documents:
-                flatten(doc, rel, (), 1, entries)
+                flatten(doc, (), 1, entries)
             add_config(facts, rel, entries)
         return role
     entries = parse_toml(text) if fmt == "toml" else parse_ini(text) if fmt == "ini" else parse_properties(text)
     flat = []
     for path, line, value in entries:
         if isinstance(value, dict):
-            flatten(value, rel, tuple(path), line, flat)
+            flatten(value, tuple(path), line, flat)
         else:
             flat.append((tuple(path), line, value))
     add_config(facts, rel, flat)
@@ -2944,16 +2994,17 @@ def norm_path(raw):
     return re.sub(r"/+", "/", path).lower()
 
 
-def route_match(code, spec, prefixes):
+def route_op(item, prefixes):
+    """The route with its normal path and that path with each known prefix taken off."""
+    norm = norm_path(item["raw"])
+    variants = {norm} | {norm[len(prefix):] or "/" for prefix in prefixes if norm == prefix or norm.startswith(prefix + "/")}
+    return dict(item, norm=norm, variants=variants)
+
+
+def route_match(code, spec):
     if code["method"] != spec["method"] and "*" not in (code["method"], spec["method"]):
         return None
-    def variants(path):
-        found = {path}
-        for prefix in prefixes:
-            if prefix and (path == prefix or path.startswith(prefix + "/")):
-                found.add(path[len(prefix):] or "/")
-        return found
-    if variants(code["norm"]) & variants(spec["norm"]):
+    if code["variants"] & spec["variants"]:
         return "exact"
     short, long_ = sorted((code["norm"], spec["norm"]), key=len)
     if short != "/" and long_.endswith(short) and any(part != "{}" for part in short.strip("/").split("/")):
@@ -2961,24 +3012,44 @@ def route_match(code, spec, prefixes):
     return None
 
 
+def route_finder(ops):
+    """A lookup of the ops that can match a route (a shared variant, or one path ending with the other), so
+    matching isn't every route against every route."""
+    def tails(norm):
+        parts = norm.strip("/").split("/")
+        return {"/" + "/".join(parts[start:]) for start in range(len(parts))}
+
+    index = {}
+    for number, op in enumerate(ops):
+        for key in {("v", v) for v in op["variants"]} | {("t", t) for t in tails(op["norm"])} | {("n", op["norm"])}:
+            index.setdefault(key, []).append(number)
+
+    def near(op):
+        keys = {("v", v) for v in op["variants"]} | {("n", t) for t in tails(op["norm"])} | {("t", op["norm"])}
+        return [ops[number] for number in sorted({n for key in keys for n in index.get(key, ())})]
+    return near
+
+
 def route_findings(facts, aligned, notes):
-    out, pairs = [], []
-    code_ops = []
-    for route in facts.routes:
-        item = dict(route, norm=norm_path(route["raw"]))
-        if not any(o["method"] == item["method"] and o["norm"] == item["norm"] for o in code_ops):
-            code_ops.append(item)
-    spec_ops = [dict(op, norm=norm_path(op["raw"])) for spec in facts.specs for op in spec["operations"]]
+    out, pairs, code_ops, seen = [], [], [], set()
     prefixes = {norm_path(p) for p in facts.mounts + [b for spec in facts.specs for b in spec["bases"]] if p and p != "/"}
+    for route in facts.routes:
+        item = route_op(route, prefixes)
+        if (item["method"], item["norm"]) not in seen:
+            seen.add((item["method"], item["norm"]))
+            code_ops.append(item)
+    spec_ops = [route_op(op, prefixes) for spec in facts.specs for op in spec["operations"]]
+    doc_ops = [route_op(doc, prefixes) for doc in facts.doc_routes]
+    near_code, near_spec, near_doc = route_finder(code_ops), route_finder(spec_ops), route_finder(doc_ops)
     if not facts.specs:
         notes.append("No OpenAPI or Swagger spec was found, so routes and request fields were compared with docs only.")
     if not code_ops:
         notes.append("No route definitions were recognised in code, so declared endpoints can't be confirmed missing.")
     matched_code = set()
     for spec in spec_ops:
-        hits = [(code, route_match(code, spec, prefixes)) for code in code_ops]
+        hits = [(code, route_match(code, spec)) for code in near_code(spec)]
         hits = [(code, how) for code, how in hits if how]
-        docs = [d for d in facts.doc_routes if route_match(dict(d, norm=norm_path(d["raw"])), spec, prefixes)]
+        docs = [d for d in near_doc(spec) if route_match(d, spec)]
         if hits:
             for code, how in hits:
                 matched_code.add(id(code))
@@ -2986,7 +3057,7 @@ def route_findings(facts, aligned, notes):
                 aligned["routes"].append({"route": "%s %s" % (spec["method"], spec["raw"]), "spec": loc(spec["path"], spec["line"]),
                                           "code": loc(code["path"], code["line"]), "match": how})
             continue
-        same_path = sorted({c["method"] for c in code_ops if route_match(dict(c, method=spec["method"]), spec, prefixes)})
+        same_path = sorted({c["method"] for c in near_code(spec) if route_match(dict(c, method=spec["method"]), spec)})
         out.append(finding("route-declared-not-implemented", "zombie", "%s %s" % (spec["method"], spec["raw"]),
                            "Confirmed Drift" if code_ops else "Unverified", "loud",
                            declared=[loc(spec["path"], spec["line"], source="openapi")] + where(docs, "method"),
@@ -3000,9 +3071,8 @@ def route_findings(facts, aligned, notes):
             out.append(finding("route-implemented-not-declared", "phantom", "%s %s" % (code["method"], code["raw"]),
                                "Confirmed Drift", "silent", code=[loc(code["path"], code["line"], handler=code.get("handler"))],
                                note="operational endpoint, often left out of a spec on purpose" if operational else None))
-    for doc in facts.doc_routes:
-        item = dict(doc, norm=norm_path(doc["raw"]))
-        if any(route_match(code, item, prefixes) for code in code_ops) or any(route_match(item, s, prefixes) for s in spec_ops):
+    for doc in doc_ops:
+        if any(route_match(code, doc) for code in near_code(doc)) or any(route_match(doc, s) for s in near_spec(doc)):
             continue
         out.append(finding("doc-route-not-implemented", "zombie", "%s %s" % (doc["method"], doc["raw"]),
                            "Stale Documentation" if code_ops else "Unverified", "loud", declared=[loc(doc["path"], doc["line"], source="docs")]))
@@ -3194,7 +3264,8 @@ def sql_findings(facts, aligned, notes):
                        "a manual change): check the live database"] if check == "sql-table-not-declared" else \
                 ["migrations in a format the scanner doesn't parse exist here"]
         out.append(finding(check, "phantom" if check != "sql-insert-omits-required" else "behavioral", subject, tier, "loud",
-                           declared=declared, code=[loc(q["path"], q["line"], sql=clip(redact_text(q["text"]), 100)) for q in queries],
+                           declared=declared, code=[loc(q["path"], q["line"], sql=clip(redact_text(
+                               re.sub(r"'(?:[^']|'')*'", "'?'", q["text"])), 100)) for q in queries],
                            note=how if not path else None, why_unverified=reasons))
     return out
 
@@ -3260,7 +3331,7 @@ def scan(root, checks=CHECKS, excludes=(), max_file_kb=1024, max_files=20000):
         gaps.append(plural(len(facts.parse_errors), "file") + " only partly read (parse errors; code falls back to "
                     "patterns, a config file's keys may be missing)")
     if facts.skipped:
-        gaps.append(plural(len(facts.skipped), "file") + " skipped (too large, binary, unreadable or a symlink)")
+        gaps.append(plural(len(facts.skipped), "path") + " skipped (too large, binary, unreadable or a symlink)")
     if facts.limit_hit:
         gaps.append("stopped at --max-files, so the rest of the tree was not read")
     if facts.graphql:
@@ -3313,27 +3384,28 @@ def lead_with_scan(report, gaps):
 
 
 def fit(report, max_kb, paths):
-    """Shorten the longest of the given lists until the JSON fits in max_kb, and say so in report["scan"]."""
-    def size():
-        return len(json.dumps(report, indent=1, ensure_ascii=False, default=str).encode("utf-8"))
+    """Shorten the longest of the given lists (or mappings) until the JSON fits in max_kb, and say so in report["scan"]."""
+    def size(value):
+        return len(json.dumps(value, indent=1, ensure_ascii=False, default=str).encode("utf-8", "backslashreplace"))
 
     trimmed = {}
-    while max_kb and size() > max_kb * 1024:
+    while max_kb and size(report) > max_kb * 1024:
         lists = []
         for path in paths:
             parent, _, key = path.rpartition(".")
             holder = report
             for part in filter(None, parent.split(".")):
                 holder = holder.get(part, {})
-            if isinstance(holder.get(key), list) and len(holder[key]) > 5:
-                lists.append((len(json.dumps(holder[key], indent=1, ensure_ascii=False, default=str).encode("utf-8")),
-                              path, holder, key))
+            if isinstance(holder.get(key), (list, dict)) and len(holder[key]) > 5:
+                lists.append((size(holder[key]), path, holder, key))
         if not lists:
             break
         width, path, holder, key = max(lists, key=lambda item: item[0])
-        total = trimmed.get(path, {}).get("of", len(holder[key]))
-        drop = int((size() - max_kb * 1024) * len(holder[key]) / width) + 1  # at this list's average item size
-        holder[key] = holder[key][:max(5, len(holder[key]) - drop)]
+        items = holder[key]
+        total = trimmed.get(path, {}).get("of", len(items))
+        drop = int((size(report) - max_kb * 1024) * len(items) / width) + 1  # at this list's average item size
+        keep = max(5, len(items) - drop)
+        holder[key] = items[:keep] if isinstance(items, list) else dict(list(items.items())[:keep])
         trimmed[path] = {"listed": len(holder[key]), "of": total}
     if trimmed:
         report["scan"].update(complete=False, trimmed=trimmed)
@@ -3365,7 +3437,7 @@ def markdown(report):
                   for e in coverage["parse_errors"][:10]]
         lines += ["- Skipped %s: %s" % (e["path"], e["reason"]) for e in coverage["skipped"][:10]]
     lines += ["", report["reminder"]]
-    return "\n".join(lines)
+    return "\n".join(" ".join(line.split()) for line in lines)  # text from the repository can't start a line of its own
 
 
 def main(argv=None):
@@ -3381,7 +3453,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8")
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")  # file names need not be valid UTF-8
     checks = [c.strip() for c in args.checks.split(",") if c.strip()]
     unknown = [c for c in checks if c not in CHECKS]
     if unknown or not checks:
@@ -3394,7 +3466,8 @@ def main(argv=None):
     report = scan(args.root, checks, args.exclude, args.max_file_kb, args.max_files)
     if args.format == "json":
         report = fit(report, args.max_kb, ["findings", "aligned.env", "aligned.config", "aligned.routes",
-                                           "aligned.sql_tables", "inventory.dynamic_env_reads", "also_noticed"])
+                                           "aligned.sql_tables", "inventory.dynamic_env_reads", "inventory.schema",
+                                           "inventory.migration_files", "inventory.config_files", "also_noticed"])
     print(json.dumps(report, indent=1, ensure_ascii=False, default=str) if args.format == "json" else markdown(report))
     return 0
 

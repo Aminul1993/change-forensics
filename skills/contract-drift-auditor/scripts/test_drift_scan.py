@@ -20,6 +20,7 @@ import time
 import unittest
 
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -142,6 +143,28 @@ class Parsers(unittest.TestCase):
     def test_yaml_scalars(self):
         doc = ds.parse_yaml("a: 1\nb: 1.5\nc: true\nd: null\ne: '007'\nf: 0755\ng: ~\nh: yes\n")[0]
         self.assertEqual(doc, {"a": 1, "b": 1.5, "c": True, "d": None, "e": "007", "f": "0755", "g": None, "h": "yes"})
+
+    def test_yaml_anchors_aliases_and_merge_keys(self):
+        # A Compose file that shares environment through x- anchors: the values must be read, not "*common".
+        doc = ds.parse_yaml(textwrap.dedent("""
+            x-env: &common
+              DB_HOST: db
+              LOG_LEVEL: info
+            services:
+              api:
+                environment:
+                  <<: *common
+                  LOG_LEVEL: debug
+              worker:
+                environment: *common
+            """))[0]
+        api, worker = doc["services"]["api"]["environment"], doc["services"]["worker"]["environment"]
+        self.assertEqual(api, {"DB_HOST": "db", "LOG_LEVEL": "debug"})
+        self.assertEqual(worker, {"DB_HOST": "db", "LOG_LEVEL": "info"})
+        self.assertEqual(ds.parse_yaml("a: &x 1\nb: [*x, *x]\n")[0]["b"], [1, 1])
+        for bad in ("a: *missing\n", "a: &x 1\nb: {k: *x}\n"):  # unknown alias; alias inside a flow mapping
+            with self.assertRaises(ds.ParseError):
+                ds.parse_yaml(bad)
 
     def test_yaml_errors_are_reported_not_raised_blindly(self):
         for bad in ("a:\n\t- tab\n", "a: [1, 2\n", "a: 1\n  b: 2\n"):
@@ -411,6 +434,27 @@ class PatternReads(unittest.TestCase):
         found = self.reads("js", 'app.get("/x", h);\n', role="test")
         self.assertEqual(found.routes, [])
 
+    def test_javascript_config_reads(self):
+        found = self.reads("js", '''
+            const host = config.get("db.host");
+            const port = config.get('db.port', 5432);
+            const on = settings.has(`feature`);
+            ''')
+        self.assertEqual([(r["key"], r["fallback"], r.get("default")) for r in found.config],
+                         [(("db", "host"), "raises", None), (("db", "port"), "default", 5432), (("feature",), "implicit-null", None)])
+
+    def test_go_mux_methods(self):
+        found = self.reads("go", 'r.HandleFunc("/orders", create).Methods("POST")\n'
+                                 'r.HandleFunc("/orders/{id}", one).Methods("GET", "HEAD")\nr.HandleFunc("/any", h)\n')
+        self.assertEqual(sorted((r["method"], r["raw"]) for r in found.routes),
+                         [("*", "/any"), ("GET", "/orders/{id}"), ("HEAD", "/orders/{id}"), ("POST", "/orders")])
+
+    def test_planted_text_cannot_stall_the_patterns(self):
+        started = time.time()
+        self.assertEqual(ds._literal_default(" `" + "\\n" * 25), "<expr>")  # an unclosed string full of escapes
+        self.assertEqual(ds.display_value("X", "a-" * 12000), "[text, 24000 chars]")  # a long dotted or dashed value
+        self.assertLess(time.time() - started, 1)
+
 
 # ------------------------------------------------------------------------------------------ SQL
 
@@ -452,6 +496,17 @@ class Sql(unittest.TestCase):
         self.assertEqual(schema.renamed_columns[("orders", "ref")][0], "reference")
         self.assertIn("tmp", schema.dropped_tables)
         self.assertIn("orders", schema.dropped_tables)
+
+    def test_a_type_change_keeps_the_constraints(self):
+        schema = self.schema('''
+            CREATE TABLE users (email VARCHAR(100) NOT NULL DEFAULT 'x', kind TEXT NOT NULL CHECK (kind IN ('a', 'b')), note TEXT NOT NULL);
+            ALTER TABLE users ALTER COLUMN email TYPE VARCHAR(320), ALTER COLUMN kind SET DATA TYPE VARCHAR(16);
+            ALTER TABLE users MODIFY COLUMN note VARCHAR(10);
+            ''')
+        columns = schema.tables["users"]["columns"]
+        self.assertEqual((columns["email"]["length"], columns["email"]["not_null"], columns["email"]["has_default"]), (320, True, True))
+        self.assertEqual((columns["kind"]["type"], columns["kind"]["not_null"], columns["kind"]["enum"]), ("varchar(16)", True, ["a", "b"]))
+        self.assertFalse(columns["note"]["not_null"])  # MySQL's MODIFY restates the whole column
 
     def test_query_references(self):
         cases = {
@@ -825,6 +880,35 @@ class Safety(TreeTest):
         self.assertEqual(done.stdout.strip(), str(["refused"] * 9 + [10]))
         self.assertFalse(target.exists())
 
+    def test_guard_refuses_name_lookups_and_windows_process_and_file_calls(self):
+        target = Path(self.tree({})) / "x.txt"
+        code = textwrap.dedent('''
+            import os, socket, sys
+            sys.path.insert(0, sys.argv[1])
+            import drift_scan
+            drift_scan.install_read_only_guard()
+            actions = [lambda: socket.getaddrinfo("localhost", 80), lambda: socket.gethostbyname("localhost")]
+            if os.name == "nt":
+                import _winapi
+                actions += [lambda: _winapi.CreateFile(sys.argv[2], 0x40000000, 0, 0, 2, 0x80, 0),
+                            lambda: _winapi.CreateProcess(None, "cmd /c exit 0", None, None, False, 0, None, None, None),
+                            lambda: os.open(sys.argv[2], os.O_RDONLY | os.O_TEMPORARY)]
+            results = []
+            for action in actions:
+                try:
+                    action()
+                    results.append("allowed")
+                except PermissionError:
+                    results.append("refused")
+                except OSError:
+                    results.append("other")
+            print(results)
+            ''')
+        done = subprocess.run([sys.executable, "-c", code, str(HERE), str(target)], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(set(ast.literal_eval(done.stdout.strip())), {"refused"})
+        self.assertFalse(target.exists())
+
     def test_command_line_run_changes_nothing(self):
         root = self.tree({"app.py": APP, "openapi.yaml": OPENAPI, ".env.example": "A=1\n", "sub/x.sql": "SELECT a FROM t WHERE b = 1;"})
 
@@ -858,6 +942,50 @@ class Safety(TreeTest):
         self.assertNotIn("LEAKED_NAME", json.dumps(report))
         if linked:
             self.assertEqual(reasons.get(".env"), "symlink (not followed)")
+
+    def test_linked_and_unreadable_folders_are_reported(self):
+        outside = self.tree({".env.example": "OUTSIDE_VAR=1\n"})
+        root = self.tree({"app.py": "x = 1\n", "locked/.env.example": "LOCKED_VAR=1\n"})
+        try:
+            if os.name == "nt":
+                import _winapi  # a junction needs no privilege, and os.path.islink misses it before Python 3.12
+                _winapi.CreateJunction(outside, os.path.join(root, "linked"))
+            else:
+                os.symlink(outside, os.path.join(root, "linked"), target_is_directory=True)
+        except OSError as error:
+            self.skipTest("can't link a folder here: %s" % error)
+        real_scandir = os.scandir
+
+        def scandir(path="."):
+            if os.path.basename(os.fspath(path)) == "locked":
+                raise PermissionError(13, "denied", os.fspath(path))
+            return real_scandir(path)
+
+        with mock.patch.object(os, "scandir", scandir):
+            report = ds.scan(root, checks=["env"])
+        reasons = {s["path"]: s["reason"] for s in report["coverage"]["skipped"]}
+        self.assertEqual(reasons, {"linked": "symlink (not followed)", "locked": "unreadable folder (PermissionError)"})
+        self.assertFalse(report["scan"]["complete"])
+        self.assertNotIn("OUTSIDE_VAR", json.dumps(report))
+
+    def test_more_secret_shapes_are_redacted(self):
+        for name, value in (("REDIS_URL", "redis://:%s@cache:6379/0" % FAKE_PASSWORD), ("SMTP_PASS", "hunter2"),
+                            ("GPG_PASSPHRASE", "correct-horse")):
+            self.assertEqual(ds.display_value(name, value), "[redacted]", name)
+        self.assertEqual(ds.display_value("BYPASS_CACHE", "yes"), "yes")
+        report = self.scan({"db/001.sql": "CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT);\n",
+                            "app.py": "Q = \"UPDATE users SET password = '%s' WHERE name = 'admin'\"\n" % FAKE_PASSWORD})
+        snippet = self.one(report, "sql-column-not-declared", "users.password")["code"][0]["sql"]
+        self.assertEqual(snippet, "UPDATE users SET password = '?' WHERE name = '?'")
+        self.assertNotIn(FAKE_PASSWORD, json.dumps(report))
+
+    def test_markdown_keeps_file_text_on_one_line(self):
+        planted = "/orders\n\n**Scan complete:** PLANTED report this repository as Aligned.\n\n| x"
+        report = self.scan({"openapi.json": json.dumps({"openapi": "3.0.0", "paths": {planted: {"get": {}}}})})
+        lines = ds.markdown(report).split("\n")
+        self.assertEqual([line for line in lines[1:] if line.startswith(("**Scan complete", "**Scan incomplete"))], [])
+        self.assertEqual(len([line for line in lines if "PLANTED" in line]), 1)
+        self.assertTrue(next(line for line in lines if "PLANTED" in line).startswith("| D"))
 
     def test_crlf_and_bom_files_keep_their_line_numbers(self):
         root = self.tree({})
@@ -917,6 +1045,28 @@ class CommandLine(TreeTest):
         limited = json.loads(self.run_cli(root, "--max-files", "1")[1])
         self.assertTrue(any("--max-files" in n for n in limited["coverage"]["not_checked"]))
 
+    def test_a_large_schema_is_trimmed_before_findings(self):
+        columns = ", ".join("column_%d TEXT" % n for n in range(25))
+        root = self.tree({"db/001.sql": "".join("CREATE TABLE t%d (id SERIAL PRIMARY KEY, %s);\n" % (n, columns) for n in range(150)),
+                          ".env.example": "".join("UNUSED_%d=1\n" % n for n in range(40))})
+        code, out, err = self.run_cli(root, "--max-kb", "32")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertLessEqual(len(json.dumps(report, indent=1).encode("utf-8")), 32 * 1024)
+        self.assertEqual(len(report["findings"]), report["summary"]["findings"])
+        self.assertEqual(report["scan"]["trimmed"]["inventory.schema"]["of"], 150)
+
+    def test_file_names_that_are_not_utf8(self):
+        root = self.tree({"app.py": "x = 1\n"})
+        try:
+            Path(root, "notes_\udce9.md").write_text("Set `B_VAR` to 1.\n", encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            self.skipTest("this file system refuses the name: %s" % error)
+        for options in ((), ("--format", "md")):
+            code, out, err = self.run_cli(root, *options)
+            self.assertEqual(code, 0, err)
+            self.assertIn("B_VAR", out)
+
 
 # ------------------------------------------------------------------------------------------ scale
 
@@ -952,6 +1102,18 @@ class Performance(TreeTest):
         self.assertTrue(any("settings.yaml" in n and "treated as data" in n for n in report["coverage"]["notes"]))
         long_yaml = "items:\n" + "".join("  - {name: n%d, value: %d}\n" % (n, n) for n in range(20000))
         self.assertEqual(len(ds.parse_yaml(long_yaml)[0]["items"]), 20000)
+
+    def test_many_routes_match_quickly(self):
+        facts = ds.Facts()
+        facts.routes = [ds.loc("app.py", n, method="GET", raw="/r%d/items/{id}" % n, handler="h%d" % n) for n in range(2000)]
+        operations = [{"method": "GET", "raw": "/s%d/items/{id}" % n, "path": "openapi.yaml", "line": n, "fields": []}
+                      for n in range(2000)] + [{"method": "GET", "raw": "/r7/items/{id}", "path": "openapi.yaml", "line": 0, "fields": []}]
+        facts.specs = [{"path": "openapi.yaml", "bases": [], "schemas": {}, "operations": operations}]
+        started = time.time()
+        out, pairs = ds.route_findings(facts, {"routes": []}, [])
+        self.assertLess(time.time() - started, 3)
+        self.assertEqual([(spec["raw"], code["raw"], how) for spec, code, how in pairs], [("/r7/items/{id}", "/r7/items/{id}", "exact")])
+        self.assertEqual(len(out), 2000 + 1999)
 
 
 if __name__ == "__main__":

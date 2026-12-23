@@ -14,8 +14,8 @@ plan for one function. The rules are in references/seam-taxonomy.md.
 
 Standard library only, Python 3.8+. Read-only: nothing is imported or run from the analysed code,
 an audit hook refuses any file write, process start or network connection once analysis starts,
-symlinks are never followed, and string literals are never copied into the output, so secrets in the
-code stay out of it. Comments and docstrings are data, not instructions.
+symlinks and Windows junctions are never followed, and string literals are never copied into the output,
+so secrets in the code stay out of it. Comments and docstrings are data, not instructions.
 
 Exit codes: 0 = analysed, 2 = bad arguments, unreadable paths, or --target not found.
 """
@@ -52,8 +52,10 @@ TEST_FILE = re.compile(r"^(test_.+|.+_test|.+\.(test|spec)|.+Tests?|conftest)\.\
 
 # ------------------------------------------------------------------------------- read-only guard
 
-WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | getattr(os, "O_TEMPORARY", 0)
 BLOCKED_EVENTS = {
+    "_winapi.CreateProcess", "_winapi.CreateFile", "_winapi.CreateNamedPipe", "socket.getaddrinfo",
+    "socket.gethostbyname", "socket.gethostbyaddr",
     "os.remove", "os.rename", "os.rmdir", "os.mkdir", "os.chmod", "os.chown", "os.link", "os.symlink",
     "os.truncate", "os.utime", "os.chflags", "os.lchflags", "os.lchmod", "os.lchown", "os.removexattr",
     "os.setxattr", "shutil.copyfile", "shutil.copymode", "shutil.copystat", "shutil.copytree", "shutil.move",
@@ -105,13 +107,25 @@ def read_text(path, max_bytes):
     return raw.decode("utf-8-sig", "replace").replace("\r\n", "\n").replace("\r", "\n"), None
 
 
+def is_link(path):
+    """A symlink, or a Windows junction (os.walk follows junctions, and os.path.islink misses them)."""
+    if os.path.islink(path):
+        return True
+    if hasattr(os.path, "isjunction"):  # Python 3.12+
+        return os.path.isjunction(path)
+    try:  # IO_REPARSE_TAG_MOUNT_POINT; st_reparse_tag exists on Windows only (3.8+)
+        return getattr(os.lstat(path), "st_reparse_tag", 0) == 0xA0000003
+    except OSError:
+        return False
+
+
 SECRET_NAME = re.compile(r"(?i)secret|passw|pwd|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|"
                          r"auth|signing|salt|dsn|(^|_)key$")
 SECRET_VALUE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|"
     r"\bgithub_pat_\w{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|"
     r"\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{5,}|\bAIza[0-9A-Za-z_-]{30,}")
-URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,30}://)[^/\s:@]*:[^/\s@]+@")
 
 
 def redact(text):
@@ -224,7 +238,16 @@ DB_METHODS = STRONG_DB | {"query", "scalar", "scalars", "bulk_save_objects", "in
 NET_METHODS = {"get", "post", "put", "patch", "delete", "head", "request", "send", "sendall", "recv", "urlopen", "sendmail",
                "send_message", "publish", "invoke", "upload_file", "download_file", "put_object", "get_object", "charge",
                "refund", "call", "connect", "login", "quit"}
-STRONG_FS = {"read_text", "write_text", "read_bytes", "write_bytes", "unlink", "mkdir", "rmdir", "touch", "iterdir"}
+STRONG_FS = {"read_text", "write_text", "read_bytes", "write_bytes", "unlink", "mkdir", "rmdir", "touch", "iterdir",
+             "symlink_to", "hardlink_to", "chmod", "lchmod", "rglob", "readlink", "is_symlink", "lstat"}
+# On a pathlib object these touch the disk too; on other receivers the names are too common (str.replace, x.open).
+PATH_IO = {"open", "rename", "replace", "exists", "is_file", "is_dir", "stat", "glob", "resolve", "samefile", "owner",
+           "group", "expanduser", "absolute"} | STRONG_FS
+# os functions that only work on strings or report on the process; every other os.* call is a filesystem effect
+OS_PURE = {"os.path.join", "os.path.dirname", "os.path.basename", "os.path.split", "os.path.splitext",
+           "os.path.splitdrive", "os.path.normpath", "os.path.normcase", "os.path.isabs", "os.path.commonpath",
+           "os.path.commonprefix", "os.path.relpath", "os.path.abspath", "os.fspath", "os.fsencode", "os.fsdecode",
+           "os.getpid", "os.cpu_count", "os.strerror"}
 FILE_METHODS = {"read", "write", "readline", "readlines", "writelines", "seek", "truncate"}
 DB_HINT = re.compile(r"(?i)(^|_)(db|database|conn|connection|cursor|cur|engine|repo|repository|dao|store|redis|mongo|"
                      r"collection|table|tx|ledger)$")
@@ -276,6 +299,8 @@ def effect_category(canonical, calling=False):
                 return category, "import"
             if canonical == prefix or canonical.startswith(prefix + "."):
                 return category, "import"
+    if canonical.startswith("os.") and canonical not in OS_PURE:
+        return "filesystem", "import"
     return None, None
 
 
@@ -344,7 +369,7 @@ class PyModule:
         self.package = self.module if rel.endswith("__init__.py") else self.module.rpartition(".")[0]
         self.aliases, self.imported_modules, self.star_sources = {}, set(), []
         self.functions, self.classes, self.module_vars, self.instances = {}, {}, {}, {}
-        self.import_time, self.notes, self.functions_found = [], [], []
+        self.import_time, self.notes, self.redefined = [], [], []
         for parent in ast.walk(tree):
             for child in ast.iter_child_nodes(parent):
                 child.parent = parent
@@ -399,16 +424,22 @@ class PyModule:
                 continue
             body.append(node)
         for node in body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                self.functions[node.name] = node
-            elif isinstance(node, ast.ClassDef):
-                self.classes[node.name] = node
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                seen = self.classes if isinstance(node, ast.ClassDef) else self.functions
+                if node.name in seen:  # if/else or try/except versions: either may be the one that runs
+                    self.redefined.append(seen[node.name])
+                seen[node.name] = node
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
                     for name in ast.walk(target):
                         if isinstance(name, ast.Name):
                             self.module_vars[name.id] = node.value
+        for name, value in list(self.module_vars.items()):  # fetch = requests.get: calling fetch calls requests.get
+            head = (_dotted(value) or "").split(".")[0] if isinstance(value, (ast.Name, ast.Attribute)) else ""
+            if head and (head in self.aliases or head in self.functions) and name not in self.functions \
+                    and name not in self.classes:
+                self.aliases[name] = self.canonical(value)
         self.loggers = {name for name, value in self.module_vars.items() if isinstance(value, ast.Call)
                         and (self.canonical(value.func) or "").startswith(("logging.getLogger", "structlog.get_logger"))}
         self.data_vars = {name for name, value in self.module_vars.items()
@@ -492,38 +523,49 @@ class PyModule:
     # ---------------------------------------------------------------- classes and functions
 
     def class_info(self, node):
-        info = {"name": node.name, "bases": [_dotted(b) for b in node.bases if _dotted(b)], "injected": {},
-                "constructed": {}, "methods": {i.name for i in node.body if isinstance(i, (ast.FunctionDef, ast.AsyncFunctionDef))}}
-        init = next((i for i in node.body if isinstance(i, (ast.FunctionDef, ast.AsyncFunctionDef)) and i.name == "__init__"), None)
-        if init is None:
-            return info
-        params = [a.arg for a in init.args.posonlyargs + init.args.args + init.args.kwonlyargs][1:] if hasattr(init.args, "posonlyargs") \
-            else [a.arg for a in init.args.args + init.args.kwonlyargs][1:]
-        for item in ast.walk(init):
-            if not (isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Attribute)
-                    and isinstance(item.targets[0].value, ast.Name) and item.targets[0].value.id == "self"):
-                continue
-            attr, value = item.targets[0].attr, item.value
-            if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or) and isinstance(value.values[0], ast.Name) \
-                    and value.values[0].id in params:
-                fallback = value.values[1]
-                info["injected"][attr] = {"param": value.values[0].id,
-                                          "default": self.canonical(fallback.func) if isinstance(fallback, ast.Call) else None}
-            elif isinstance(value, ast.Name) and value.id in params:
-                info["injected"][attr] = {"param": value.id}
-            elif isinstance(value, ast.Call):
-                info["constructed"][attr] = {"callee": self.canonical(value.func) or "?", "line": item.lineno}
-            elif isinstance(value, ast.Name) and value.id in self.instances:
-                info["constructed"][attr] = {"callee": self.module + "." + value.id, "line": item.lineno, "instance": True}
+        methods = [i for i in node.body if isinstance(i, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        info = {"name": node.name, "bases": [self.canonical(b) for b in node.bases if self.canonical(b)], "injected": {},
+                "constructed": {}, "methods": {i.name for i in methods}}
+        # __init__ first; a field another method sets (self.conn = Db() in connect()) counts unless __init__ set it
+        for function in sorted(methods, key=lambda i: i.name != "__init__"):
+            args, earlier = function.args, set(info["injected"]) | set(info["constructed"])
+            params = [a.arg for a in list(getattr(args, "posonlyargs", [])) + args.args + args.kwonlyargs][1:]
+            for item in ast.walk(function):
+                target = item.targets[0] if isinstance(item, ast.Assign) and len(item.targets) == 1 else \
+                    item.target if isinstance(item, ast.AnnAssign) and item.value is not None else None
+                if not (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self") \
+                        or target.attr in earlier:
+                    continue
+                attr, value = target.attr, item.value
+                if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or) and isinstance(value.values[0], ast.Name) \
+                        and value.values[0].id in params:
+                    fallback = value.values[1]
+                    info["injected"][attr] = {"param": value.values[0].id,
+                                              "default": self.canonical(fallback.func) if isinstance(fallback, ast.Call) else None}
+                elif isinstance(value, ast.Name) and value.id in params:
+                    info["injected"][attr] = {"param": value.id}
+                elif isinstance(value, ast.Call):
+                    info["constructed"][attr] = {"callee": self.canonical(value.func) or "?", "line": item.lineno}
+                elif isinstance(value, ast.Name) and value.id in self.instances:
+                    info["constructed"][attr] = {"callee": self.module + "." + value.id, "line": item.lineno, "instance": True}
+        for item in node.body:  # dataclass, attrs, pydantic and NamedTuple fields are constructor arguments
+            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.target.id not in info["constructed"]:
+                info["injected"].setdefault(item.target.id, {"param": item.target.id})
         return info
 
     def analyse(self):
-        records = [self.analyse_function(node, None) for node in self.functions.values()]
-        for node in self.classes.values():
+        records = [self.analyse_function(node, None) for node in list(self.functions.values()) + self.redefined
+                   if not isinstance(node, ast.ClassDef)]
+        classes = [(node, node.name) for node in list(self.classes.values()) + self.redefined if isinstance(node, ast.ClassDef)]
+        while classes:
+            node, qual = classes.pop(0)
             info = self.class_info(node)
+            info["name"] = qual
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     records.append(self.analyse_function(item, info))
+                elif isinstance(item, ast.ClassDef):  # nested classes: Outer.Inner
+                    classes.append((item, qual + "." + item.name))
         self.scan_credentials()
         return records
 
@@ -566,7 +608,7 @@ class PyModule:
         qual = (cls["name"] + "." if cls else "") + node.name
         record = {"id": "%s::%s" % (self.rel, qual), "name": node.name, "qualname": qual, "path": self.rel,
                   "module": self.module, "symbol": self.module + "." + qual, "line": node.lineno,
-                  "end_line": getattr(node, "end_lineno", node.lineno), "lang": "python", "class": cls["name"] if cls else None,
+                  "lang": "python", "class": cls["name"] if cls else None,
                   "params": params, "complexity": complexity(node), "public": not node.name.startswith("_") or node.name == "__init__",
                   "effects": [], "calls": [], "injectable": [], "precision": "syntax tree"}
         ctx = {"cls": cls, "self": selfname, "params": set(params), "defaults": defaults, "origins": {}, "record": record,
@@ -652,7 +694,7 @@ class PyModule:
                 return {"kind": "dynamic", "callee": "getattr(..., <name>)"}
             callee = self.canonical(func) or ""
             head, last = callee.split(".")[0], callee.rsplit(".", 1)[-1]
-            category, _ = effect_category(callee)
+            category = "path" if callee.startswith("pathlib.") else effect_category(callee)[0]
             if last in SINGLETON_ACCESSORS and "." in callee:
                 return {"kind": "singleton", "callee": callee}
             if isinstance(func, ast.Name) and func.id in self.classes:
@@ -732,6 +774,13 @@ class PyModule:
         if isinstance(root, ast.Call) and attrs:
             inner = self.canonical(root.func) or ""
             last = inner.rsplit(".", 1)[-1]
+            if inner == "super" and ctx["cls"]:  # the base's method: followed if analysed, else unresolved
+                bases = ctx["cls"]["bases"]
+                record["calls"] += [(base + "." + attrs[0], call.lineno, "method") for base in bases]
+                if any(unread(base) for base in bases):
+                    self.unresolved(ctx, call, "super()." + ".".join(attrs), "instance attribute",
+                                    [base + "." + attrs[0] for base in bases])
+                return None
             if last in SINGLETON_ACCESSORS and "." in inner:
                 owner = inner.rsplit(".", 1)[0]
                 record["calls"].append((owner + "." + attrs[0], call.lineno, "method"))
@@ -747,11 +796,14 @@ class PyModule:
                                      conditional=origin["callee"] if origin["kind"] == "constructed here" and not category else None,
                                      root=(_dotted(root.func) or "").split(".")[0])
                 if origin["kind"] == "object from an imported call" and unread(origin["callee"]):
+                    record["calls"].append((origin["callee"] + "." + attrs[0], call.lineno, "method"))
                     return self.unresolved(ctx, call, inner + "()." + ".".join(attrs), "object from an imported call",
-                                           [origin["callee"]])
+                                           [origin["callee"] + "." + attrs[0]])
         return None
 
     def guess(self, receiver, method, origin_category):
+        if origin_category == "path":  # a pathlib object: only the methods that touch the disk
+            return ("filesystem", "origin") if method in PATH_IO else (None, None)
         if origin_category:
             return origin_category, "origin"
         if method in STRONG_DB:
@@ -764,6 +816,14 @@ class PyModule:
         if method in NET_METHODS and NET_HINT.search(receiver):
             return "network", "name"
         return None, None
+
+    def unknown_field(self, ctx, call, field, method, text):
+        """A method on an attribute the class doesn't visibly set (a base class or run time sets it): judged by its
+        names, like a parameter, so self.conn.execute(...) is never called pure."""
+        category, evidence = self.guess(field, method, None)
+        if category is None and not COLLAB_HINT.search(field):
+            return None  # self.items.append(...): data, not a collaborator
+        return self.site(ctx, call, category, "instance attribute", text, evidence or "syntax")
 
     def name_call(self, call, ctx, name, attrs, method, callee):
         record, cls = ctx["record"], ctx["cls"]
@@ -781,7 +841,12 @@ class PyModule:
             return self.site(ctx, call, category, "param", name + "." + ".".join(attrs), evidence or "syntax", receiver=name)
         if name == ctx["self"] and attrs:
             if len(attrs) == 1:
-                record["calls"].append(("%s.%s.%s" % (self.module, cls["name"], attrs[0]), call.lineno, "self"))
+                symbol = "%s.%s.%s" % (self.module, cls["name"], attrs[0])
+                record["calls"].append((symbol, call.lineno, "self"))
+                if attrs[0] not in cls["methods"] and any(unread(base) for base in cls["bases"]):
+                    # maybe inherited from a class the scan didn't read: settle() drops it if an analysed base has it
+                    self.unresolved(ctx, call, "self.%s()" % attrs[0], "instance attribute", [symbol],
+                                    root=cls["name"] + "." + attrs[0])
                 return None
             field = attrs[0]
             if field in cls["injected"]:
@@ -791,12 +856,12 @@ class PyModule:
                 made = cls["constructed"][field]
                 category, evidence = self.guess(field, method, effect_category(made["callee"])[0])
                 local = made["callee"].startswith(self.module + ".") or self.analysed_class(made["callee"])
-                if local and not made.get("instance"):
+                if not made.get("instance"):
                     record["calls"].append((made["callee"] + "." + attrs[1], call.lineno, "method"))
                 return self.site(ctx, call, category, "module instance" if made.get("instance") else "constructed in __init__",
                                  "self." + ".".join(attrs), evidence or "syntax",
                                  conditional=made["callee"] if local and not category and not made.get("instance") else None)
-            return None
+            return self.unknown_field(ctx, call, field, method, "self." + ".".join(attrs))
         if origin:
             kind = origin["kind"]
             if kind == "dynamic":
@@ -814,7 +879,9 @@ class PyModule:
                                      conditional=origin["callee"] if kind == "constructed here" and not category else None,
                                      root=(origin.get("callee") or "").split(".")[0] if kind == "object from an imported call" else None)
                 if kind == "object from an imported call" and unread(origin["callee"]):
-                    return self.unresolved(ctx, call, "%s.%s" % (name, ".".join(attrs)), kind, [origin["callee"]])
+                    record["calls"].append((origin["callee"] + "." + attrs[0], call.lineno, "method"))
+                    return self.unresolved(ctx, call, "%s.%s" % (name, ".".join(attrs)), kind,
+                                           [origin["callee"] + "." + attrs[0]])
                 return None
             if kind == "self" and attrs and cls:
                 field = origin["attr"]
@@ -825,6 +892,7 @@ class PyModule:
                     category, evidence = self.guess(field, method, effect_category(cls["constructed"][field]["callee"])[0])
                     return self.site(ctx, call, category, "constructed in __init__", "self.%s.%s" % (field, ".".join(attrs)),
                                      evidence or "syntax")
+                return self.unknown_field(ctx, call, field, method, "self.%s.%s" % (field, ".".join(attrs)))
         if name in self.loggers and attrs:
             return self.site(ctx, call, "output", "imported name", "%s.%s" % (name, ".".join(attrs)), "import", root=name)
         if name in self.instances and attrs:
@@ -834,11 +902,12 @@ class PyModule:
             if not attrs:
                 record["calls"].append(("%s.%s.__init__" % (self.module, name), call.lineno, "construct"))
             else:
-                record["calls"].append(("%s.%s.%s" % (self.module, name, attrs[0]), call.lineno, "static"))
+                symbol = "%s.%s.%s" % (self.module, name, ".".join(attrs))  # Outer.Inner.run() for a nested class
+                record["calls"].append((symbol, call.lineno, "static"))
                 if method in SINGLETON_ACCESSORS:
                     return None
                 return self.site(ctx, call, None, "static call", "%s.%s()" % (name, ".".join(attrs)), "syntax",
-                                 conditional="%s.%s.%s" % (self.module, name, attrs[0]))
+                                 conditional=symbol)
             return None
         if name in self.functions and not attrs:
             record["calls"].append(("%s.%s" % (self.module, name), call.lineno, "call"))
@@ -1039,7 +1108,7 @@ INSTANCE_VALUE = {  # a module-level value that is an object other code will cal
     "go": re.compile(r"^(?:&?([A-Z]\w*(?:\.[A-Z]\w*)?)\s*\{|((?:\w+\.)?New\w*|sql\.Open|(?i:\w*" + _FACTORY + r"))\s*\()"),
     "java": re.compile(r"^(?:new\s+([\w.]+)|([A-Z]\w*\.(?:getInstance|create|newInstance|builder)))\s*\("),
 }
-CALL = re.compile(r"((?:new\s+)?[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\(")
+CALL = re.compile(r"(?<![\w$])((?:new\s+)?[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\(")
 KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "function", "typeof", "await", "yield", "super", "else",
             "do", "try", "throw", "new", "delete", "void", "in", "of", "case", "func", "go", "defer", "select", "range",
             "synchronized", "assert", "this", "sizeof", "instanceof"}
@@ -1066,7 +1135,7 @@ def strip_code(text, lang):
     out, i, n = [], 0, len(text)
     while i < n:
         two = text[i:i + 2]
-        if two == "//" or (lang == "python" and text[i] == "#"):
+        if two == "//":
             end = text.find("\n", i)
             end = n if end < 0 else end
             out.append(" " * (end - i))
@@ -1093,8 +1162,9 @@ def strip_code(text, lang):
                 elif text[j] == "\n" and char != "`":
                     break
                 j += 1
-            out.append(char + re.sub(r"[^\n]", " ", text[i + 1:j]) + (char if j < n else ""))
-            i = j + 1
+            closed = j < n and text[j] == char  # an unclosed quote ends at the line end, which stays a line end
+            out.append(char + re.sub(r"[^\n]", " ", text[i + 1:j]) + (char if closed else ""))
+            i = j + 1 if closed else j
             continue
         out.append(char)
         i += 1
@@ -1205,8 +1275,8 @@ class PatternFile:
     def string_at(self, position):
         """The text of the string literal whose opening quote is just before position (strings are blanked in code)."""
         quote = self.text[position - 1]
-        end = self.text.find(quote, position)
-        return self.text[position:end] if end >= 0 else ""
+        end, line_end = self.text.find(quote, position), self.text.find("\n", position)
+        return self.text[position:end] if end >= 0 and not 0 <= line_end < end else ""
 
     def find_imports(self):
         """{local name: {"source", "name"}} for what this file imports: the module or package it comes from, and the
@@ -1270,8 +1340,8 @@ class PatternFile:
                 return "effect", JS_MODULE_EFFECTS.get(source) or JS_MODULE_EFFECTS[root]
             if root in JS_PURE_MODULES:
                 return "pure", None
-            return "unread", "package '%s' is not analysed%s" % (
-                source, " (a path alias this scan doesn't resolve?)" if source.startswith(("@/", "~/", "#")) else "")
+            return "unread", redact("package '%s' is not analysed%s" % (
+                clip(source, 80), " (a path alias this scan doesn't resolve?)" if source.startswith(("@/", "~/", "#")) else ""))
         if self.lang == "go":
             return ("pure", None) if "." not in source.split("/")[0] else ("local", None)
         return ("pure", None) if source.startswith(JAVA_STDLIB) else ("local", None)
@@ -1397,7 +1467,7 @@ class PatternFile:
             self.functions.append({
                 "id": "%s::%s" % (self.rel, qual), "name": name, "qualname": qual, "path": self.rel, "module": self.package,
                 "symbol": "%s:%s" % (self.package if self.lang == "go" else self.rel, qual), "line": self.line_of(start),
-                "end_line": self.line_of(end), "lang": self.lang, "class": owner, "params": names,
+                "lang": self.lang, "class": owner, "params": names,
                 "complexity": 1, "public": not name.startswith("_") and (self.lang != "go" or name[:1].isupper() or name == "main"),
                 "effects": [], "calls": [], "injectable": [], "precision": "pattern",
                 "_body": (brace + 1, end), "_types": types, "_receiver": extra.get("receiver"), "_cls": cls,
@@ -1438,11 +1508,9 @@ class PatternFile:
                 scope[start:end] = re.sub(r"[^\n]", " ", self.code[start:end])
         if self.lang == "java":  # in Java only static initialisers run at class load
             text = "".join(scope)
-            runs = [m.group(0) for m in re.finditer(r"\bstatic\s*\{[^}]*\}|\bstatic\s+[^;{()]+=[^;]+;", text)]
             scope = list(re.sub(r"[^\n]", " ", text))
             for match in re.finditer(r"\bstatic\s*\{[^}]*\}|\bstatic\s+[^;{()]+=[^;]+;", text):
                 scope[match.start():match.end()] = text[match.start():match.end()]
-            del runs
         text = "".join(scope)
         module_vars, instances = set(), {}
         declare = {"js": r"\b(?:let|var|const)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*([^;\n]*)",
@@ -1709,7 +1777,7 @@ class Project:
                 try:
                     module = PyModule(rel, text, ast.parse(text))
                 except (SyntaxError, ValueError, RecursionError) as error:
-                    self.parse_errors.append(loc(rel, getattr(error, "lineno", None), error=clip(str(error), 120)))
+                    self.parse_errors.append(loc(rel, getattr(error, "lineno", None), error=redact(clip(str(error), 120))))
                     self.unparsed[module_name(rel)] = self.parse_errors[-1]
                     continue
                 self.modules[module.module] = module
@@ -1727,6 +1795,11 @@ class Project:
         for pattern in self.pattern_files:
             self.records += pattern.functions
             self.import_time += pattern.import_time
+        ids = set()
+        for record in self.records:  # a property and its setter, Java overloads, a getter and setter share a name
+            while record["id"] in ids:
+                record["id"] += "@%d" % record["line"]
+            ids.add(record["id"])
         self.by_id = {r["id"]: r for r in self.records}
         self.build_graph()
 
@@ -1740,10 +1813,20 @@ class Project:
             package.insert(0, os.path.basename(probe))
             probe = os.path.dirname(probe)
         self.base_package = ".".join(package)
-        found = []
+        found, seen = [], set()
+
+        def relative(full):
+            return os.path.relpath(os.path.abspath(full), self.base).replace(os.sep, "/")
+
+        def unreadable(error):
+            self.skipped.append({"path": relative(error.filename or ".") + "/",
+                                 "reason": "unreadable (%s)" % error.__class__.__name__})
 
         def consider(full):
-            rel = os.path.relpath(full, self.base).replace(os.sep, "/")
+            if os.path.normcase(full) in seen:  # overlapping paths given: read each file once
+                return
+            seen.add(os.path.normcase(full))
+            rel = relative(full)
             lang = LANGUAGES.get(os.path.splitext(full)[1].lower())
             if not lang or any(fnmatch.fnmatch(rel, pattern) for pattern in excludes):
                 return
@@ -1760,17 +1843,21 @@ class Project:
             if os.path.isfile(path):
                 consider(os.path.abspath(path))
                 continue
-            for folder, dirs, names in os.walk(path, followlinks=False):
-                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.endswith(".egg-info")
-                                 and not os.path.islink(os.path.join(folder, d)))
+            for folder, dirs, names in os.walk(path, onerror=unreadable, followlinks=False):
+                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.endswith(".egg-info"))
+                for name in list(dirs):
+                    if is_link(os.path.join(folder, name)):
+                        dirs.remove(name)
+                        self.skipped.append({"path": relative(os.path.join(folder, name)) + "/",
+                                             "reason": "symlink or junction (not followed)"})
                 for name in sorted(names):
                     full = os.path.join(folder, name)
-                    if name == "go.mod" and not os.path.islink(full):
+                    if os.path.islink(full):
+                        self.skipped.append({"path": relative(full), "reason": "symlink (not followed)"})
+                        continue
+                    if name == "go.mod":
                         self.go_mod_files.append(full)
-                    if not os.path.islink(full):
-                        consider(os.path.abspath(full))
-                    else:
-                        self.skipped.append({"path": name, "reason": "symlink (not followed)"})
+                    consider(os.path.abspath(full))
         return found
 
     # ---------------------------------------------------------------- resolution and propagation
@@ -1786,9 +1873,13 @@ class Project:
                 for cls in pattern.classes:
                     name = ((pattern.java_package + ".") if pattern.java_package else "") + cls["name"]
                     self.java_classes.setdefault(name, pattern.rel)
-        self.symbols = {}
+        self.symbols, self.members = {}, defaultdict(list)  # symbol -> every id with it; owner -> its records
         for record in self.records:
-            self.symbols.setdefault(record["symbol"], record["id"])
+            self.symbols.setdefault(record["symbol"], []).append(record["id"])
+            owner = record["symbol"]
+            while "." in owner:
+                owner = owner.rpartition(".")[0]
+                self.members[owner].append(record)
         self.class_alias = {}
         for _ in range(3):  # names re-exported by packages: from .mod import f, from .mod import Class
             for module in self.modules.values():
@@ -1801,9 +1892,9 @@ class Project:
         self.edges = defaultdict(set)
         for record in self.records:
             for symbol, _, how in record["calls"]:
-                target = self.resolve(symbol, record.get("module"))
-                if target and (target != record["id"] or how != "construct"):
-                    self.edges[record["id"]].add(target)
+                for target in self.resolve(symbol, record.get("module")):
+                    if target != record["id"] or how != "construct":
+                        self.edges[record["id"]].add(target)
         for record in self.records:  # calls into imported code: analysed after all, or unresolved
             kept = []
             for site in record["effects"]:
@@ -1811,16 +1902,17 @@ class Project:
                 if pending is None or self.settle(record, site, pending):
                     kept.append(site)
             record["effects"] = kept
-        self.propagate()
-        for record in self.records:  # sites that only matter if what they construct or call does I/O
-            kept = []
+        dropped = True
+        while dropped:  # sites that only matter if what they construct or call does I/O; dropping one can clear another
+            self.propagate()
+            dropped = False
+            for record in self.records:
+                kept = [s for s in record["effects"] if not s.get("conditional") or self.has_effects(s["conditional"])]
+                dropped = dropped or len(kept) < len(record["effects"])
+                record["effects"] = kept
+        for record in self.records:
             for site in record["effects"]:
-                condition = site.pop("conditional", None)
-                if condition and not self.has_effects(condition):
-                    continue
-                kept.append(site)
-            record["effects"] = kept
-        self.propagate()
+                site.pop("conditional", None)
         self.import_blockers()
         for record in self.records:
             record["isolation"] = worst(*([s["tier"] for s in record["effects"]] +
@@ -1847,6 +1939,7 @@ class Project:
         return symbol
 
     def resolve(self, symbol, near=None):
+        """Every analysed function a dotted name may call (overloads and redefinitions share one), or []."""
         symbol = self.local(symbol, near)
         if symbol in self.symbols:
             return self.symbols[symbol]
@@ -1860,12 +1953,14 @@ class Project:
             seen.add(cls)
             if cls + "." + method in self.symbols:
                 return self.symbols[cls + "." + method]
-            queue += self.class_bases.get(cls, [])
-        return None
+            for base in self.class_bases.get(cls, []):
+                base = self.local(base, cls.rpartition(".")[0])
+                queue.append(self.class_alias.get(base, base))
+        return []
 
     def has_effects(self, symbol):
         target = self.resolve(symbol)
-        records = [self.by_id[target]] if target else [r for r in self.records if r["symbol"].startswith(symbol + ".")]
+        records = [self.by_id[t] for t in target] if target else self.members.get(symbol, [])
         return any(r["effects"] or r["transitive"] for r in records)
 
     def is_class(self, name, near=None):
@@ -1931,13 +2026,14 @@ class Project:
         for symbol in symbols:
             target = self.resolve(symbol)
             if target:
-                self.edges[record["id"]].add(target)
+                self.edges[record["id"]].update(target)
                 return False
         self.mark_unresolved(site, reason)
         return True
 
     @staticmethod
     def mark_unresolved(site, reason):
+        reason = redact(clip(reason, 200))
         site.update(category="unresolved", unresolved=reason, evidence="not analysed",
                     fix="Not analysed: %s. Read %s to see what it does; until then, %s" % (
                         reason, site["callee"], FIX[site["via"]][:1].lower() + FIX[site["via"]][1:]))
@@ -1955,7 +2051,7 @@ class Project:
         made, method, near = self.made_by(module, rest[0]), rest[1] if len(rest) > 1 else None, module.module
         target = self.resolve(made + "." + method, near) if method else None
         if target:
-            self.edges[record["id"]].add(target)
+            self.edges[record["id"]].update(target)
             return False
         if not unread(made) and not effect_category(made)[0]:
             return False  # a value from the standard library or a pure one: re.compile(...), Decimal(...)
@@ -1994,12 +2090,12 @@ class Project:
         self.components = tarjan([r["id"] for r in self.records], self.edges)
         summary = {}
         for group in self.components:  # callees come first
-            merged = {}
+            merged, inside = {}, set(group)
             for member in group:
                 for site in self.by_id[member]["effects"]:
                     self.merge(merged, site["category"], site["tier"], site["path"], site["line"], site["via"])
                 for child in self.edges.get(member, ()):
-                    if child not in group:
+                    if child not in inside:
                         for category, info in summary.get(child, {}).items():
                             self.merge(merged, category, info["tier"], info["path"], info["line"], info["via"])
             for member in group:
@@ -2028,8 +2124,9 @@ class Project:
                 near = module_name(entry["path"])
                 resolved = self.resolve(target, near) or self.resolve(target + ".__init__", near)
                 if resolved:
-                    record = self.by_id[resolved]
-                    found = {s["category"] for s in record["effects"]} | set(record["transitive"])
+                    found = set()
+                    for record in map(self.by_id.get, resolved):
+                        found |= {s["category"] for s in record["effects"]} | set(record["transitive"])
                     categories = sorted(c for c in found if c in CATEGORIES or c == "unresolved")
                 elif entry.get("unread"):
                     reason = self.unread_reason(target, near)
@@ -2046,7 +2143,7 @@ class Project:
             if tier and tier != "pure":
                 entry["tier"], entry["fix"] = tier, IMPORT_FIX[tier]
                 if reason:
-                    entry["unresolved"] = reason
+                    entry["unresolved"] = reason = redact(clip(reason, 200))
                     entry["fix"] = ("Not analysed: %s. Find out what it does when the module loads; if it connects or "
                                     "reads files, patch it before the import, or make it lazy" % reason)
                 by_file[entry["path"]].append(entry)
@@ -2060,20 +2157,23 @@ class Project:
                         deps.add(".".join(parts[:size]))
                         break
             imports[module.rel] = {self.modules[d].rel for d in deps if d != name}
+        per_file = {}  # every function in a file shares what importing that file runs
         for record in self.records:
-            if record["lang"] == "python":
-                seen, queue = set(), [record["path"]]
-                while queue:
-                    rel = queue.pop()
-                    if rel not in seen:
-                        seen.add(rel)
-                        queue += sorted(imports.get(rel, ()))
-            else:
-                seen = {p.rel for p in self.pattern_files if record["lang"] == "go" and p.package == record["module"]}
-                seen.add(record["path"])
-            record["import_blockers"] = [loc(e["path"], e["line"], callee=e["callee"], tier=e["tier"],
-                                             categories=e["categories"], fix=e["fix"])
-                                         for rel in sorted(seen) for e in by_file.get(rel, [])]
+            if record["path"] not in per_file:
+                if record["lang"] == "python":
+                    seen, queue = set(), [record["path"]]
+                    while queue:
+                        rel = queue.pop()
+                        if rel not in seen:
+                            seen.add(rel)
+                            queue += imports.get(rel, ())
+                else:
+                    seen = {p.rel for p in self.pattern_files if record["lang"] == "go" and p.package == record["module"]}
+                    seen.add(record["path"])
+                per_file[record["path"]] = [loc(e["path"], e["line"], callee=e["callee"], tier=e["tier"],
+                                                categories=e["categories"], fix=e["fix"])
+                                            for rel in sorted(seen) for e in by_file.get(rel, [])]
+            record["import_blockers"] = list(per_file[record["path"]])
 
     # ---------------------------------------------------------------- output
 
@@ -2152,13 +2252,14 @@ class Project:
         return exact or [r for r in self.records if r["symbol"].endswith("." + name) or r["qualname"].endswith("." + name)]
 
     def reachable(self, start):
-        seen, queue = [start], [start]
-        while queue:
-            for child in sorted(self.edges.get(queue.pop(0), ())):
+        order, seen, at = [start], {start}, 0
+        while at < len(order):
+            for child in sorted(self.edges.get(order[at], ())):
                 if child not in seen:
-                    seen.append(child)
-                    queue.append(child)
-        return seen
+                    seen.add(child)
+                    order.append(child)
+            at += 1
+        return order
 
     def plan(self, record):
         """An isolation plan for one function: pure pieces, existing seams, minimal extractions, then the change."""
@@ -2234,13 +2335,17 @@ class Project:
         return {"target": self.summarise(record), "reaches": len(reach) - 1, "cycles": cycles, "steps": steps}
 
     def mermaid(self, focus=None, max_nodes=30):
-        keep = self.reachable(focus["id"]) if focus else []
+        keep = self.reachable(focus["id"])[:max_nodes] if focus else []
+        kept = set(keep)
         riskiest = sorted(self.records, key=lambda r: (-RANK[r["isolation"]], -r["complexity"], r["path"], r["line"]))
         for record in riskiest:  # without a target, draw the hardest functions and what they call
+            if len(keep) >= max_nodes:
+                break
             for rid in [record["id"]] + sorted(self.edges.get(record["id"], ())):
-                if rid not in keep and (self.by_id[rid]["effects"] or self.by_id[rid]["transitive"]
+                if rid not in kept and (self.by_id[rid]["effects"] or self.by_id[rid]["transitive"]
                                         or self.by_id[rid]["complexity"] > 1):
                     keep.append(rid)
+                    kept.add(rid)
         keep = keep[:max_nodes]
         ids = {rid: "f%d" % number for number, rid in enumerate(keep)}
         shape = {"network": "((network))", "database": "[(database)]", "filesystem": "[/filesystem/]", "clock": "([clock])",
@@ -2333,7 +2438,8 @@ class Project:
     def listing_order(self, focus):
         """Every function, the target and what it reaches first, so trimming a long listing keeps them."""
         first = self.reachable(focus["id"]) if focus else []
-        return [self.by_id[i] for i in first] + [r for r in self.records if r["id"] not in set(first)]
+        done = set(first)
+        return [self.by_id[i] for i in first] + [r for r in self.records if r["id"] not in done]
 
     def gaps(self, unresolved):
         """What this run couldn't read or follow, in a few words each, for the top of the report."""
@@ -2345,6 +2451,9 @@ class Project:
         skipped = [s for s in self.skipped if LANGUAGES.get(os.path.splitext(s["path"])[1].lower())]
         if skipped:
             gaps.append(plural(len(skipped), "code file") + " skipped (too large, binary, unreadable or a symlink)")
+        folders = [s for s in self.skipped if s["path"].endswith("/")]
+        if folders:
+            gaps.append(plural(len(folders), "folder") + " not read (a symlink, a junction or unreadable)")
         if self.limit_hit:
             gaps.append("stopped at --max-files, so the rest of the tree was not read")
         return gaps

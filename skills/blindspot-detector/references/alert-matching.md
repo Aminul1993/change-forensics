@@ -24,7 +24,7 @@ What the code passes to the metric constructor is not always the series name. Ea
 | | Through statsd_exporter into Prometheus | dots become underscores: `svc_jobs_failed` (plus `_total` for counters with some mappings) |
 | `cloudwatch` | `put_metric_data(MetricData=[{"MetricName": "X"}])` | `X` in the namespace given |
 
-The scanner records every series name an emission is queried by (`exposed_as`). It matches an alert **exactly** when the alert's name is one of them, and **normalized** when they agree after lower-casing, turning `.`, `-` and `/` into `_`, and dropping a trailing `_total`. A normalized match is a lead (statsd_exporter or a vendor mapping may make it real); confirm it.
+The scanner records every series name an emission is queried by (`exposed_as`). It matches an alert **exactly** when the alert's name is one of them, and **normalized** when they agree after lower-casing, turning `.`, `-` and `/` into `_`, and dropping a trailing `_total`. A normalized match is a lead (statsd_exporter or a vendor mapping may make it real); confirm it. `prometheus_client`, `prom-client` and `go-prometheus` export exactly the names above, so for them only an exact match counts: an alert on `jobs` for `Counter("jobs")` watches a series that doesn't exist and is `can_fire: doubtful`.
 
 ## Selectors and label filters
 
@@ -37,7 +37,9 @@ In PromQL, `rate(payouts_failures_total{reason="bank_rejected"}[1h])` watches on
 
 **Recording rules**: an alert on `job:payouts_processed:rate1h` watches whatever that rule's `expr` reads. The scanner follows recording rules (up to five deep) and reports the match `via_recording`. Label filters on the recorded series are not pushed down: check them by hand.
 
-**`absent()`**: `absent(x)` fires when the series is missing. It covers "the job stopped reporting", not "the job reported errors". The scanner marks these matches `how: absent()`.
+**`absent()`**: `absent(x)` fires when the series is missing. It covers "the job stopped reporting", not "the job reported errors". The scanner marks these matches `how: absent()` and doesn't count them as coverage of the branch that emits the series.
+
+Strings in matchers are decoded as PromQL decodes them: `{reason!~"bank\\.timeout"}` is the regex `bank\.timeout`.
 
 Datadog metric queries (`sum(last_5m):sum:svc.jobs.failed{env:prod,kind:db}.as_count() > 3`) are read the same way: the dotted metric name, and `tag:value` filters (with `!` for negation and `*` wildcards). CloudWatch alarms match on `metric_name`; dimensions and namespace are shown but not compared.
 
@@ -53,7 +55,7 @@ A log line is covered only if something turns it into an alert:
 | Google Cloud log-based metric | `google_logging_metric` plus an alert policy on it | The filter text |
 | Grafana alert on a Loki data source | Provisioned alert rules with a LogQL `expr` | As Loki |
 
-The scanner matches an **event key** (an identifier-like first argument, `log.error("payout_failed", ...)`, or a leading `export_failed:` in a message) as a whole token, and a free-text message by its longest fixed piece. Structured loggers put the key in a field (`event` for structlog, `msg` for pino and zap); make sure the filter reads the same field.
+The scanner matches an **event key** (an identifier-like first argument, `log.error("payout_failed", ...)`, or a leading `export_failed:` in a message) as a whole token, and a free-text message by its longest fixed piece. Filters that exclude lines are left out first: a key after LogQL `!=` or `!~`, or after `NOT` or `-` in a Datadog or CloudWatch query, is not watched. Structured loggers put the key in a field (`event` for structlog, `msg` for pino and zap); make sure the filter reads the same field.
 
 ## Where alert definitions live
 
@@ -77,9 +79,9 @@ Dashboards (Grafana JSON, Datadog dashboards) are read too: they make telemetry 
 - **notify** if it has any other `*_configs` (Slack, email, webhook, Teams, SNS);
 - **none** if it has no configs at all: the usual `"null"` receiver used to silence a team's alerts. An alert routed there covers nothing.
 
-Inhibition rules and silences are not evaluated: silences live in Alertmanager, not in the repository.
+Inhibition rules and silences are not evaluated: silences live in Alertmanager, not in the repository. With more than one Alertmanager config (staging and production, say), every alert is routed through each and keeps the worst result, and the `scan` line says so.
 
-**Datadog**: the `@` handles in the monitor's `message` (`@pagerduty-...` pages, `@slack-...` and email notify). A monitor with none notifies no one. **CloudWatch**: an alarm with `alarm_actions` notifies through SNS (who is subscribed is usually outside the repository); one without actions notifies no one. **Grafana**: contact points and notification policies are reported as unknown unless provisioned.
+**Datadog**: the `@` handles in the monitor's `message` (`@pagerduty-...` pages, `@slack-...` and email notify). A monitor with none notifies no one; one muted for every scope (`"options": {"silenced": {"*": ...}}` in an export) is paused. **CloudWatch**: an alarm with `alarm_actions` notifies through SNS (who is subscribed is usually outside the repository); one without actions, or with `actions_enabled = false` (`ActionsEnabled: false`), notifies no one. **Grafana**: contact points and notification policies are reported as unknown unless provisioned.
 
 The **time to notify** estimate is in [observability-tiers.md](observability-tiers.md#time-to-notice).
 

@@ -12,7 +12,7 @@
       "name": "change-forensics",
       "source": "./",
       "description": "Read-only impact analysis before a change ships, cited decision history for code that already exists, evidence-labelled drift audits of specs, docs and config, seam maps for getting legacy code under test, and observability audits that find failures nobody would notice.",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "category": "development",
       "homepage": "https://github.com/Aminul1993/change-forensics",
       "tags": ["impact-analysis", "blast-radius", "git-history", "adr", "contract-drift", "legacy-code", "observability", "skills"]
