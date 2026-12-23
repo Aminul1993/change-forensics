@@ -1224,19 +1224,18 @@ class Regressions(TreeTest):
         root = self.tree({"a.py": "def ok(x):\n    return x\n", "sub/linked.py": "def l():\n    return 1\n",
                           "shared/net.py": "import requests\ndef hit():\n    return requests.get('u')\n",
                           "locked/x.py": "def x():\n    return 1\n"})
-        real_islink, real_walk = os.path.islink, os.walk
+        real_islink, real_scandir = os.path.islink, os.scandir
 
         def islink(path):  # this machine may not be allowed to make symlinks: pretend two are
             return os.path.basename(path) in ("shared", "linked.py") or real_islink(path)
 
-        def walk(top, onerror=None, followlinks=False):
-            for folder, dirs, names in real_walk(top, followlinks=followlinks):
-                if "locked" in dirs:
-                    dirs.remove("locked")
-                    onerror(PermissionError(13, "denied", os.path.join(folder, "locked")))
-                yield folder, dirs, names
+        # Fail the listing rather than replace os.walk: before 3.12, os.walk calls itself through the module name.
+        def scandir(path="."):
+            if os.path.basename(os.fspath(path)) == "locked":
+                raise PermissionError(13, "denied", os.fspath(path))
+            return real_scandir(path)
 
-        with mock.patch.object(sm.os.path, "islink", islink), mock.patch.object(sm.os, "walk", walk):
+        with mock.patch.object(os.path, "islink", islink), mock.patch.object(os, "scandir", scandir):
             project = sm.Project([root])
         self.assertEqual({s["path"] for s in project.skipped}, {"shared/", "sub/linked.py", "locked/"})
         self.assertEqual([r["qualname"] for r in project.records], ["ok"])
